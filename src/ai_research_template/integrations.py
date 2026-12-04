@@ -1,0 +1,538 @@
+"""Offline MathKB JSONL export, read-only mock MCP, and Research Hub contracts.
+
+Strict boundaries:
+- Offline-only adapter; never connects to production MathKB DB, live MCP, or Hub deploy.
+- ProofGraph span validation follows the exact upstream specification in
+  ``mathkb/src/lib/proofGraph.ts:62-91@f99e59c0463aa82b916264b64851efb0e60bca98``:
+  lines split on ``/\\r?\\n/``, 1-based inclusive line numbers ``start..end``,
+  and ``quote in "\\n".join(lines[start - 1 : end])``.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+LOCAL_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,80}$")
+
+KIND_RULES: tuple[tuple[str, str], ...] = (
+    ("docs/decisions/", "adr"),
+    ("docs/paper1/", "paper"),
+    ("docs/paper2/", "paper"),
+    ("docs/studies/", "study"),
+    ("docs/plans/", "plan"),
+    ("docs/experiments/", "experiment"),
+    ("docs/audits/", "audit"),
+    ("docs/specs/", "spec"),
+    ("references/", "reference"),
+    ("kb/", "kb"),
+    ("reports/", "report"),
+)
+
+FORBIDDEN_PATH_PREFIXES = (
+    "docs/templates/",
+    "docs/examples/",
+    "outputs/",
+    "raw/",
+    "logs/",
+    ".venv/",
+    "dist/",
+    "build/",
+)
+FORBIDDEN_SUFFIXES = frozenset({".html", ".htm", ".log", ".env", ".key", ".pem"})
+SECRET_PATTERNS = (
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
+    re.compile(r"sk-[A-Za-z0-9]{20,}"),
+    re.compile(r"(?i)(api[_-]?key|secret[_-]?token)\s*[:=]\s*['\"]?[A-Za-z0-9_-]{12,}"),
+)
+
+AUTHORITATIVE_HUB_EXTENSIONS = frozenset({".md", ".csv", ".json", ".tex", ".lean"})
+DERIVED_HUB_EXTENSIONS = frozenset({".html", ".htm"})
+
+
+class IntegrationContractError(ValueError):
+    """Raised when an offline export, proof graph, or hub manifest violates contract."""
+
+
+def classify_document_kind(path: str) -> str:
+    """Derive document kind strictly from repository-relative path."""
+    for prefix, kind in KIND_RULES:
+        if path.startswith(prefix):
+            return kind
+    return "doc"
+
+
+def extract_h1_title(body: str, fallback: str) -> str:
+    """Extract H1 heading (no arbitrary frontmatter extraction)."""
+    for line in re.split(r"\r?\n", body):
+        stripped = line.strip()
+        if stripped.startswith("# "):
+            heading = stripped[2:].strip()
+            if heading:
+                return heading
+    for line in re.split(r"\r?\n", body):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            heading = stripped.lstrip("#").strip()
+            if heading:
+                return heading
+        elif stripped:
+            return stripped[:120]
+    return fallback
+
+
+def hash_body(body: str) -> str:
+    """UTF-8 SHA-256 hex digest matching ``mathkb/src/lib/proofGraph.ts:62``."""
+    return sha256(body.encode("utf-8")).hexdigest()
+
+
+def _check_clean_research_path_and_body(path: str, body: str) -> None:
+    normalized = path.lstrip("./")
+    if ".." in Path(normalized).parts or normalized.startswith("/"):
+        raise IntegrationContractError(f"Unsafe path in allowlist: {path!r}")
+    for prefix in FORBIDDEN_PATH_PREFIXES:
+        if normalized.startswith(prefix) or f"/{prefix}" in normalized:
+            raise IntegrationContractError(
+                f"Excluded non-research path rejected from corpus: {path!r}"
+            )
+    suffix = Path(normalized).suffix.lower()
+    if suffix in FORBIDDEN_SUFFIXES or Path(normalized).name.startswith(".env"):
+        raise IntegrationContractError(
+            f"Forbidden file type rejected from corpus: {path!r}"
+        )
+    for pattern in SECRET_PATTERNS:
+        if pattern.search(body):
+            raise IntegrationContractError(
+                f"Secret-like pattern detected; refusing export for {path!r}"
+            )
+
+
+def _git_show_blob(repo_root: Path, commit_sha: str, rel_path: str) -> bytes:
+    if not HEX40_RE.match(commit_sha):
+        raise IntegrationContractError(
+            f"commit_sha must be a pinned 40-char lowercase hex SHA: {commit_sha!r}"
+        )
+    verify = subprocess.run(
+        ["git", "-C", str(repo_root), "cat-file", "-t", commit_sha],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify.returncode != 0 or verify.stdout.strip() != "commit":
+        raise IntegrationContractError(
+            f"Pinned commit_sha not found in {repo_root}: {commit_sha}"
+        )
+    blob = subprocess.run(
+        ["git", "-C", str(repo_root), "show", f"{commit_sha}:{rel_path}"],
+        capture_output=True,
+        check=False,
+    )
+    if blob.returncode != 0:
+        raise IntegrationContractError(
+            f"Blob {commit_sha}:{rel_path} not readable in {repo_root}"
+        )
+    return blob.stdout
+
+
+def export_mathkb_jsonl(
+    allowlist: list[dict[str, Any]],
+    output_path: Path,
+    *,
+    repo_roots: dict[str, Path],
+) -> list[dict[str, Any]]:
+    """Export approved research Markdown records at pinned SHAs to MathKB JSONL.
+
+    Only ``record_category == "research"`` entries with ``approved == True`` are
+    exported. Operations/template catalogs must use ``export_operations_catalog``.
+    """
+    records: list[dict[str, Any]] = []
+    for entry in allowlist:
+        repo = entry.get("repo")
+        commit_sha = entry.get("commit_sha")
+        rel_path = entry.get("path")
+        category = entry.get("record_category")
+        approved = entry.get("approved")
+        expected_blob_sha = entry.get("expected_blob_sha256")
+
+        if category != "research":
+            raise IntegrationContractError(
+                f"Non-research category {category!r} cannot enter MathKB research "
+                f"corpus (path={rel_path!r}); use operations catalog instead."
+            )
+        if approved is not True:
+            raise IntegrationContractError(
+                f"Unapproved record rejected from MathKB corpus: {repo}:{rel_path}"
+            )
+        if not isinstance(repo, str) or repo not in repo_roots:
+            raise IntegrationContractError(f"Unknown repository in allowlist: {repo!r}")
+        if not isinstance(commit_sha, str) or not isinstance(rel_path, str):
+            raise IntegrationContractError("Allowlist entry requires commit_sha & path")
+
+        blob = _git_show_blob(repo_roots[repo], commit_sha, rel_path)
+        actual_sha = sha256(blob).hexdigest()
+        if expected_blob_sha is not None and actual_sha != expected_blob_sha:
+            raise IntegrationContractError(
+                f"blob_sha256 mismatch for {repo}:{rel_path}: "
+                f"expected {expected_blob_sha}, got {actual_sha}"
+            )
+        body = blob.decode("utf-8")
+        _check_clean_research_path_and_body(rel_path, body)
+
+        records.append(
+            {
+                "doc_key": f"{repo}:{rel_path}",
+                "repo": repo,
+                "path": rel_path,
+                "commit_sha": commit_sha,
+                "blob_sha256": actual_sha,
+                "title": extract_h1_title(body, rel_path),
+                "kind": classify_document_kind(rel_path),
+                "body": body,
+            }
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps(rec, ensure_ascii=False) for rec in records]
+    output_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return records
+
+
+def export_operations_catalog(
+    entries: list[dict[str, Any]],
+    output_path: Path,
+    *,
+    repo_roots: dict[str, Path],
+) -> dict[str, Any]:
+    """Export template/operations catalog separately from the research corpus."""
+    items: list[dict[str, Any]] = []
+    for entry in entries:
+        category = entry.get("record_category")
+        if category not in {"operations", "template"}:
+            raise IntegrationContractError(
+                f"Operations catalog accepts only operations/template, got {category!r}"
+            )
+        repo = str(entry["repo"])
+        commit_sha = str(entry["commit_sha"])
+        rel_path = str(entry["path"])
+        blob = _git_show_blob(repo_roots[repo], commit_sha, rel_path)
+        items.append(
+            {
+                "doc_key": f"{repo}:{rel_path}",
+                "repo": repo,
+                "path": rel_path,
+                "commit_sha": commit_sha,
+                "blob_sha256": sha256(blob).hexdigest(),
+                "record_category": category,
+            }
+        )
+    catalog = {
+        "schema_version": 1,
+        "adapter_mode": "offline_only",
+        "catalog_kind": "operations_and_templates",
+        "items": items,
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(catalog, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return catalog
+
+
+def check_evidence_spans(body: str, spans: list[dict[str, Any]]) -> None:
+    """Validate 1-based inclusive line spans matching mathkb proofGraph.ts:64-72."""
+    lines = re.split(r"\r?\n", body)
+    for span in spans:
+        if not isinstance(span, dict):
+            raise IntegrationContractError("Evidence span must be an object")
+        start = span.get("start")
+        end = span.get("end")
+        quote = span.get("quote")
+        if (
+            not isinstance(start, int)
+            or isinstance(start, bool)
+            or not isinstance(end, int)
+            or isinstance(end, bool)
+            or not isinstance(quote, str)
+        ):
+            raise IntegrationContractError(f"Malformed evidence span: {span!r}")
+        if start < 1 or start > end or end > len(lines) or not quote.strip():
+            raise IntegrationContractError(
+                f"Quote does not match lines {start}-{end} (total lines: {len(lines)})"
+            )
+        window = "\n".join(lines[start - 1 : end])
+        if quote not in window:
+            raise IntegrationContractError(f"Quote does not match lines {start}-{end}")
+
+
+def validate_proof_review(body: str, review: dict[str, Any]) -> None:
+    """Validate a proofGraph review payload matching mathkb proofGraph.ts:50-91."""
+    if not isinstance(review, dict):
+        raise IntegrationContractError("Review payload must be an object")
+    if "evidence_class" in review:
+        raise IntegrationContractError(
+            "proofGraph review must not mix evidence_class into proofGraph schema"
+        )
+    if review.get("approved") is not True:
+        raise IntegrationContractError("Review must have approved=true")
+    body_hash = review.get("bodyHash")
+    if not isinstance(body_hash, str) or not HEX64_RE.match(body_hash):
+        raise IntegrationContractError("Review bodyHash must be a 64-char hex digest")
+    if hash_body(body) != body_hash:
+        raise IntegrationContractError("Document body changed (bodyHash mismatch)")
+
+    statements = review.get("statements")
+    proofs = review.get("proofs")
+    if not isinstance(statements, list) or not isinstance(proofs, list):
+        raise IntegrationContractError("Review requires statements and proofs lists")
+
+    stmt_ids: set[str] = set()
+    all_ids: set[str] = set()
+    for item in statements:
+        if "evidence_class" in item:
+            raise IntegrationContractError(
+                "proofGraph statement must not embed evidence_class"
+            )
+        sid = item.get("id")
+        if not isinstance(sid, str) or not LOCAL_ID_RE.match(sid):
+            raise IntegrationContractError(f"Invalid statement local ID: {sid!r}")
+        if item.get("kind") not in {"theorem", "lemma"}:
+            raise IntegrationContractError(
+                f"Invalid statement kind: {item.get('kind')}"
+            )
+        if sid in all_ids:
+            raise IntegrationContractError(f"Duplicate local ID: {sid}")
+        stmt_ids.add(sid)
+        all_ids.add(sid)
+        check_evidence_spans(body, [item["claim"], *item.get("assumptions", [])])
+
+    for proof in proofs:
+        pid = proof.get("id")
+        if not isinstance(pid, str) or not LOCAL_ID_RE.match(pid):
+            raise IntegrationContractError(f"Invalid proof local ID: {pid!r}")
+        if pid in all_ids:
+            raise IntegrationContractError(f"Duplicate local ID: {pid}")
+        all_ids.add(pid)
+        proves = proof.get("proves")
+        if proves not in stmt_ids:
+            raise IntegrationContractError(f"Unknown proved statement: {proves}")
+        proof_ev = proof["evidence"]
+        uses = proof.get("uses", [])
+        check_evidence_spans(body, [proof_ev, *(u["evidence"] for u in uses)])
+        for use in uses:
+            u_ev = use["evidence"]
+            if u_ev["start"] < proof_ev["start"] or u_ev["end"] > proof_ev["end"]:
+                raise IntegrationContractError(
+                    "Application evidence is outside its proof"
+                )
+
+
+def _statement_id(doc_key: str, body_hash: str, local_id: str) -> str:
+    return json.dumps([doc_key, body_hash, local_id], separators=(",", ":"))
+
+
+class OfflineMockMcp:
+    """Read-only offline mock matching MathKB search/get/proof-dependency shapes."""
+
+    def __init__(
+        self,
+        documents: list[dict[str, Any]],
+        reviews: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.adapter_mode = "offline_readonly_mock"
+        self._docs: dict[str, dict[str, Any]] = {}
+        for doc in documents:
+            doc_key = str(doc["doc_key"])
+            body = str(doc["body"])
+            expected = doc.get("blob_sha256")
+            actual = hash_body(body)
+            if expected is not None and expected != actual:
+                raise IntegrationContractError(
+                    f"Mock document body hash mismatch for {doc_key}"
+                )
+            self._docs[doc_key] = {**doc, "blob_sha256": actual}
+
+        self._reviews: dict[str, dict[str, Any]] = {}
+        for review in reviews or []:
+            doc_key = str(review["docKey"])
+            if doc_key not in self._docs:
+                raise IntegrationContractError(
+                    f"Proof review references unknown docKey: {doc_key}"
+                )
+            validate_proof_review(self._docs[doc_key]["body"], review)
+            self._reviews[doc_key] = review
+
+    def search_documents(
+        self, query: str, *, kind: str | None = None
+    ) -> list[dict[str, Any]]:
+        needle = query.lower()
+        hits: list[dict[str, Any]] = []
+        for doc in self._docs.values():
+            if kind is not None and doc.get("kind") != kind:
+                continue
+            haystack = f"{doc.get('title', '')}\n{doc.get('body', '')}".lower()
+            if needle in haystack:
+                hits.append(
+                    {
+                        "doc_key": doc["doc_key"],
+                        "repo": doc["repo"],
+                        "path": doc["path"],
+                        "commit_sha": doc.get("commit_sha"),
+                        "title": doc.get("title"),
+                        "kind": doc.get("kind"),
+                    }
+                )
+        return sorted(hits, key=lambda item: item["doc_key"])
+
+    def get_document(self, doc_key: str) -> dict[str, Any] | None:
+        doc = self._docs.get(doc_key)
+        return dict(doc) if doc is not None else None
+
+    def list_proof_statements(self, doc_key: str) -> list[dict[str, Any]]:
+        review = self._reviews.get(doc_key)
+        doc = self._docs.get(doc_key)
+        if review is None or doc is None:
+            return []
+        source = {
+            "docKey": doc_key,
+            "commitSha": doc.get("commit_sha"),
+            "repo": doc["repo"],
+            "path": doc["path"],
+        }
+        return [
+            {
+                **stmt,
+                "statementId": _statement_id(doc_key, review["bodyHash"], stmt["id"]),
+                "source": source,
+            }
+            for stmt in review["statements"]
+        ]
+
+    def get_proof_dependencies(
+        self, doc_key: str, local_id: str
+    ) -> list[dict[str, Any]]:
+        review = self._reviews.get(doc_key)
+        doc = self._docs.get(doc_key)
+        if review is None or doc is None:
+            return []
+        source = {
+            "docKey": doc_key,
+            "commitSha": doc.get("commit_sha"),
+            "repo": doc["repo"],
+            "path": doc["path"],
+        }
+        stmt_index = {
+            (s["source"]["docKey"], s["id"]): s
+            for key in self._reviews
+            for s in self.list_proof_statements(key)
+        }
+        deps: list[dict[str, Any]] = []
+        for proof in review["proofs"]:
+            if proof["proves"] != local_id:
+                continue
+            for use in proof["uses"]:
+                target_ref = use["target"]
+                target_stmt = stmt_index.get(
+                    (target_ref["docKey"], target_ref["localId"])
+                )
+                if target_stmt is None:
+                    raise IntegrationContractError(
+                        f"Missing target statement: {target_ref}"
+                    )
+                deps.append(
+                    {
+                        "path": [
+                            _statement_id(doc_key, review["bodyHash"], local_id),
+                            target_stmt["statementId"],
+                        ],
+                        "target": target_stmt,
+                        "application": {**use["evidence"], **source},
+                    }
+                )
+        return deps
+
+
+@dataclass(frozen=True)
+class HubManifestReport:
+    ok: bool
+    errors: list[str]
+
+
+def validate_hub_manifest(manifest: dict[str, Any]) -> HubManifestReport:
+    """Validate Research Hub source/figure manifest (authoritative vs derived HTML)."""
+    errors: list[str] = []
+    if manifest.get("schema_version") != 1:
+        errors.append("Hub manifest requires schema_version == 1")
+    if manifest.get("derived_html_policy") != "derived_never_authoritative":
+        errors.append("Hub manifest must declare derived_html_policy")
+
+    sources = manifest.get("sources")
+    if not isinstance(sources, list) or not sources:
+        errors.append("Hub manifest requires non-empty sources list")
+    else:
+        for item in sources:
+            path = str(item.get("path", ""))
+            ext = Path(path).suffix.lower()
+            if ext in DERIVED_HUB_EXTENSIONS:
+                errors.append(f"HTML cannot be an authoritative source: {path}")
+            elif ext not in AUTHORITATIVE_HUB_EXTENSIONS:
+                errors.append(f"Unsupported authoritative extension for {path}: {ext}")
+            sha = item.get("source_sha")
+            if not isinstance(sha, str) or not HEX40_RE.match(sha):
+                errors.append(f"Source {path} requires 40-char pinned source_sha")
+            blob_sha = item.get("blob_sha256")
+            if not isinstance(blob_sha, str) or not HEX64_RE.match(blob_sha):
+                errors.append(f"Source {path} requires 64-char blob_sha256")
+
+    aggregates = manifest.get("selected_aggregates")
+    if not isinstance(aggregates, list):
+        errors.append("Hub manifest requires selected_aggregates list")
+    else:
+        for agg in aggregates:
+            path = str(agg.get("path", ""))
+            if any(path.startswith(p) for p in ("raw/", "outputs/", "logs/")):
+                errors.append(
+                    f"Raw/output logs forbidden in selected_aggregates: {path}"
+                )
+            ext = Path(path).suffix.lower()
+            if ext not in {".csv", ".json"}:
+                errors.append(f"Selected aggregate must be CSV or JSON: {path}")
+
+    return HubManifestReport(ok=not errors, errors=errors)
+
+
+def build_researcher_hub_view(
+    manifest: dict[str, Any],
+    *,
+    proof_states: list[dict[str, Any]],
+    experiments: list[dict[str, Any]],
+    filter_layer: str | None = None,
+) -> dict[str, Any]:
+    """Build offline data contract demo for researcher entry/changes/proofs/filters."""
+    validation = validate_hub_manifest(manifest)
+    if not validation.ok:
+        raise IntegrationContractError(
+            f"Invalid Hub manifest: {'; '.join(validation.errors)}"
+        )
+    filtered_experiments = [
+        exp
+        for exp in experiments
+        if filter_layer is None or exp.get("layer") == filter_layer
+    ]
+    return {
+        "schema_version": 1,
+        "mode": "offline_data_contract_demo_no_prod_ui",
+        "entry": manifest.get("entry"),
+        "recent_changes": list(manifest.get("recent_changes", [])),
+        "proof_states": list(proof_states),
+        "experiments": filtered_experiments,
+        "selected_aggregates": list(manifest.get("selected_aggregates", [])),
+    }

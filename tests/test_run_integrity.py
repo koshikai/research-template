@@ -419,3 +419,49 @@ def test_logging_completion_no_abba_deadlock(
     assert errors == ["RunImmutabilityError"]
     assert (run_dir / "logs" / "experiment.log").read_bytes() == before_bytes
     assert verify_run(run_dir).ok
+
+
+def test_v2_manifest_structural_contradictions_are_rejected(tmp_path: Path) -> None:
+    """Negative regression test for manifest.run_state, run_id, and field types."""
+    run_dir = _complete_sample_run(tmp_path)
+    manifest_path = run_dir / MANIFEST_FILENAME
+    original = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # 1. Contradictory run_state in v2 manifest
+    bad_state = {**original, "run_state": "failed"}
+    manifest_path.write_text(json.dumps(bad_state), encoding="utf-8")
+    r_state = verify_run(run_dir)
+    assert not r_state.ok
+    assert r_state.compatibility_mode == "v2_invalid"
+    assert r_state.run_state != "completed"
+    assert any("run_state" in err for err in r_state.errors)
+
+    # 2. Mismatched run_id in v2 manifest
+    bad_id = {**original, "run_id": "other_run_id"}
+    manifest_path.write_text(json.dumps(bad_id), encoding="utf-8")
+    r_id = verify_run(run_dir)
+    assert not r_id.ok
+    assert r_id.compatibility_mode == "v2_invalid"
+    assert any("run_id" in err for err in r_id.errors)
+
+    # 3. Malformed artifact entry types (negative size_bytes, bool size_bytes, bad sha)
+    bad_art = json.loads(json.dumps(original))
+    bad_art["artifacts"][0]["size_bytes"] = -5
+    manifest_path.write_text(json.dumps(bad_art), encoding="utf-8")
+    r_neg = verify_run(run_dir)
+    assert not r_neg.ok
+    assert r_neg.compatibility_mode == "v2_invalid"
+
+    bad_bool = json.loads(json.dumps(original))
+    bad_bool["artifacts"][0]["size_bytes"] = True
+    manifest_path.write_text(json.dumps(bad_bool), encoding="utf-8")
+    r_bool = verify_run(run_dir)
+    assert not r_bool.ok
+    assert r_bool.compatibility_mode == "v2_invalid"
+
+    bad_sha = json.loads(json.dumps(original))
+    bad_sha["artifacts"][0]["sha256"] = "not-a-sha"
+    manifest_path.write_text(json.dumps(bad_sha), encoding="utf-8")
+    r_sha = verify_run(run_dir)
+    assert not r_sha.ok
+    assert r_sha.compatibility_mode == "v2_invalid"

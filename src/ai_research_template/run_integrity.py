@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import platform
+import re
 import subprocess
 import sys
 import threading
@@ -26,6 +27,7 @@ LOCK_FILENAME = ".run.lock"
 IMMUTABILITY_SCOPE = "api_enforced_not_os_root"
 RUN_STATES = frozenset({"incomplete", "failed", "completed"})
 _INTERNAL_FILES = frozenset({MANIFEST_FILENAME, STATE_FILENAME, LOCK_FILENAME})
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class RunImmutabilityError(PermissionError):
@@ -844,6 +846,19 @@ def _verify_v2_manifest(
     manifest: dict[str, Any],
     errors: list[str],
 ) -> int:
+    if manifest.get("run_state") != "completed":
+        got_state = manifest.get("run_state")
+        errors.append(f"v2 manifest run_state must be 'completed', got {got_state!r}")
+    if manifest.get("run_id") != canonical_dir.name:
+        errors.append(
+            f"v2 manifest run_id ({manifest.get('run_id')!r}) does not match "
+            f"directory name ({canonical_dir.name!r})"
+        )
+    for req_str in ("finished_utc", "params", "metrics"):
+        val = manifest.get(req_str)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"v2 manifest requires non-empty string field: {req_str}")
+
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, list):
         errors.append("v2 manifest must contain an 'artifacts' list")
@@ -857,7 +872,17 @@ def _verify_v2_manifest(
         rel = item.get("path")
         expected_sha = item.get("sha256")
         expected_size = item.get("size_bytes")
-        if not isinstance(rel, str) or not isinstance(expected_sha, str):
+        role = item.get("role")
+        if (
+            not isinstance(rel, str)
+            or not rel
+            or not isinstance(expected_sha, str)
+            or not _HEX64_RE.match(expected_sha)
+            or not isinstance(expected_size, int)
+            or isinstance(expected_size, bool)
+            or expected_size < 0
+            or (role is not None and not isinstance(role, str))
+        ):
             errors.append(f"Malformed artifact entry: {item}")
             continue
         if rel == MANIFEST_FILENAME:
@@ -876,7 +901,7 @@ def _verify_v2_manifest(
             errors.append(f"Declared artifact missing: {rel}")
             continue
         actual_size = target.stat().st_size
-        if isinstance(expected_size, int) and actual_size != expected_size:
+        if actual_size != expected_size:
             errors.append(
                 f"Artifact size mismatch for {rel}: "
                 f"expected {expected_size}, got {actual_size}"
@@ -892,6 +917,69 @@ def _verify_v2_manifest(
         if required not in seen_paths:
             errors.append(f"Required artifact missing from v2 manifest: {required}")
     return checked
+
+
+def _scan_run_symlinks(canonical_dir: Path, errors: list[str]) -> None:
+    for root_str, dirnames, filenames in os.walk(canonical_dir, followlinks=False):
+        root_path = Path(root_str)
+        for name in (*dirnames, *filenames):
+            candidate = root_path / name
+            if candidate.is_symlink():
+                errors.append(f"Symlink detected inside run directory: {candidate}")
+
+
+def _finalize_manifest_report(
+    canonical_dir: Path,
+    manifest: dict[str, Any],
+    state: dict[str, Any] | None,
+    errors: list[str],
+    warnings: list[str],
+) -> RunVerificationReport:
+    schema_version = manifest.get("schema_version")
+    is_v1 = schema_version == 1 or (
+        schema_version is None and "artifacts" not in manifest
+    )
+    if is_v1:
+        checked = _verify_v1_manifest(canonical_dir, manifest, errors, warnings)
+        effective_version: int | None = 1
+    elif schema_version == 2:
+        checked = _verify_v2_manifest(canonical_dir, manifest, errors)
+        effective_version = 2
+    else:
+        errors.append(f"Unsupported manifest schema_version: {schema_version!r}")
+        checked = 0
+        effective_version = None
+
+    if state is not None and state.get("run_state") not in {None, "completed"}:
+        errors.append(
+            f"state.json ({state.get('run_state')}) disagrees with published manifest"
+        )
+
+    if effective_version == 1:
+        compat = "v1_readonly" if not errors else "v1_invalid"
+        reported_state = "completed" if not errors else "invalid"
+    elif effective_version == 2:
+        compat = "v2_verified" if not errors else "v2_invalid"
+        raw_state = manifest.get("run_state")
+        reported_state = (
+            "completed"
+            if not errors
+            else (raw_state if isinstance(raw_state, str) else "invalid")
+        )
+    else:
+        compat = "unsupported"
+        reported_state = "invalid"
+
+    return RunVerificationReport(
+        run_dir=canonical_dir,
+        ok=not errors,
+        run_state=reported_state,
+        schema_version=effective_version,
+        compatibility_mode=compat,
+        checked_artifacts=checked,
+        errors=errors,
+        warnings=warnings,
+    )
 
 
 def verify_run(output_dir: Path) -> RunVerificationReport:
@@ -920,12 +1008,7 @@ def verify_run(output_dir: Path) -> RunVerificationReport:
         )
 
     canonical_dir = output_dir.resolve()
-    for root_str, dirnames, filenames in os.walk(canonical_dir, followlinks=False):
-        root_path = Path(root_str)
-        for name in (*dirnames, *filenames):
-            candidate = root_path / name
-            if candidate.is_symlink():
-                errors.append(f"Symlink detected inside run directory: {candidate}")
+    _scan_run_symlinks(canonical_dir, errors)
 
     manifest_path = canonical_dir / MANIFEST_FILENAME
     state: dict[str, Any] | None = None
@@ -981,39 +1064,7 @@ def verify_run(output_dir: Path) -> RunVerificationReport:
             errors=[*errors, "manifest.json must be a JSON object"],
         )
 
-    schema_version = manifest.get("schema_version")
-    is_v1 = schema_version == 1 or (
-        schema_version is None and "artifacts" not in manifest
-    )
-    if is_v1:
-        checked = _verify_v1_manifest(canonical_dir, manifest, errors, warnings)
-        compat = "v1_readonly"
-        effective_version = 1
-    elif schema_version == 2:
-        checked = _verify_v2_manifest(canonical_dir, manifest, errors)
-        compat = "v2_verified"
-        effective_version = 2
-    else:
-        errors.append(f"Unsupported manifest schema_version: {schema_version!r}")
-        checked = 0
-        compat = "unsupported"
-        effective_version = None
-
-    if state is not None and state.get("run_state") not in {None, "completed"}:
-        errors.append(
-            f"state.json ({state.get('run_state')}) disagrees with published manifest"
-        )
-
-    return RunVerificationReport(
-        run_dir=canonical_dir,
-        ok=not errors,
-        run_state="completed",
-        schema_version=effective_version,
-        compatibility_mode=compat,
-        checked_artifacts=checked,
-        errors=errors,
-        warnings=warnings,
-    )
+    return _finalize_manifest_report(canonical_dir, manifest, state, errors, warnings)
 
 
 def load_run(output_dir: Path) -> dict[str, Any]:

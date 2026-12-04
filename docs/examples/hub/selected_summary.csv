@@ -1,0 +1,3 @@
+n_nodes,total_states,fixed_points,hamming_sum,mean_hamming_step,evidence_class
+3,8,0,12,1.5,finite_exhaustive
+4,16,0,32,2.0,finite_exhaustive
