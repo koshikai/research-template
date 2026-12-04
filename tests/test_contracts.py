@@ -150,6 +150,31 @@ def test_blanket_legacy_evidence_rejects_promotion_at_all_levels() -> None:
     assert validate_document_contract(hyp_contract).ok
 
 
+def test_blanket_legacy_evidence_respects_conservatively_downgraded_claim() -> None:
+    """paper_proof explicitly downgraded to exploratory cannot get blanket exact."""
+    downgraded_doc = _base_contract()
+    downgraded_doc["claims"] = [
+        {
+            "local_id": "conservative_proof",
+            "statement": "紙上証明の草稿だが探索扱いとして記録する。",
+            "evidence_class": "paper_proof",
+            "legacy_evidence": "exploratory",
+            "sources": [{"ref": "docs/notes.md"}],
+        }
+    ]
+
+    for stronger in ("exact", "empirical"):
+        downgraded_doc["blanket_legacy_evidence"] = stronger
+        res = validate_document_contract(downgraded_doc)
+        assert not res.ok
+        assert any("cannot exceed the weakest claim evidence" in e for e in res.errors)
+
+    # Matching conservative blanket 'exploratory' is accepted
+    downgraded_doc["blanket_legacy_evidence"] = "exploratory"
+    res_ok = validate_document_contract(downgraded_doc)
+    assert res_ok.ok, res_ok.errors
+
+
 def test_separates_layer_and_record_category_and_maps_evidence() -> None:
     bad = _base_contract()
     bad["layer"] = "operations"  # record_category value must not be accepted as layer

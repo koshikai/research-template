@@ -246,13 +246,29 @@ def validate_claim(claim: dict[str, Any]) -> ValidationResult:
     return ValidationResult(ok=not errors, errors=errors, warnings=warnings)
 
 
+def _effective_claim_legacy(
+    claim: dict[str, Any], ev: EvidenceClass
+) -> LegacyEvidence:
+    """Return explicit claim legacy_evidence (never stronger than default map)."""
+    default_legacy = EVIDENCE_TO_LEGACY[ev]
+    raw_legacy = claim.get("legacy_evidence")
+    if isinstance(raw_legacy, str):
+        try:
+            explicit = LegacyEvidence(raw_legacy)
+        except ValueError:
+            return default_legacy
+        if _LEGACY_STRENGTH[explicit] <= _LEGACY_STRENGTH[default_legacy]:
+            return explicit
+    return default_legacy
+
+
 def _validate_claims_list(
     claims_list: list[dict[str, Any]],
     errors: list[str],
     warnings: list[str],
-) -> list[EvidenceClass]:
+) -> list[tuple[EvidenceClass, LegacyEvidence]]:
     seen_ids: set[str] = set()
-    claim_evidences: list[EvidenceClass] = []
+    claim_evidences: list[tuple[EvidenceClass, LegacyEvidence]] = []
     for claim in claims_list:
         res = validate_claim(claim)
         errors.extend(res.errors)
@@ -266,9 +282,11 @@ def _validate_claims_list(
             ev_raw = claim.get("evidence_class")
             if isinstance(ev_raw, str):
                 try:
-                    claim_evidences.append(EvidenceClass(ev_raw))
+                    ev = EvidenceClass(ev_raw)
                 except ValueError:
                     pass
+                else:
+                    claim_evidences.append((ev, _effective_claim_legacy(claim, ev)))
     return claim_evidences
 
 
@@ -319,7 +337,7 @@ def validate_document_contract(
     claims = contract.get("claims")
     if not isinstance(claims, list) or not claims:
         errors.append("Document contract must include a non-empty 'claims' list")
-        claim_evidences: list[EvidenceClass] = []
+        claim_evidences: list[tuple[EvidenceClass, LegacyEvidence]] = []
     else:
         claim_evidences = _validate_claims_list(claims, errors, warnings)
 
@@ -330,9 +348,9 @@ def validate_document_contract(
         )
         if isinstance(blanket_enum, LegacyEvidence) and claim_evidences:
             min_strength = min(
-                _LEGACY_STRENGTH[EVIDENCE_TO_LEGACY[ev]] for ev in claim_evidences
+                _LEGACY_STRENGTH[eff_legacy] for _, eff_legacy in claim_evidences
             )
-            distinct_classes = {ev.value for ev in claim_evidences}
+            distinct_classes = {ev.value for ev, _ in claim_evidences}
             if _LEGACY_STRENGTH[blanket_enum] > min_strength:
                 errors.append(
                     f"Document blanket_legacy_evidence ({blanket_enum.value!r}) "
