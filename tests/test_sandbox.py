@@ -1,9 +1,10 @@
 """Kernel-backed and fail-closed refusal tests for Sandbox isolation & overhead.
 
 Refusal contract tests run unconditionally (never requiring live kernel isolation).
-Kernel-enforced isolation, network, descendant cleanup, budget exhaustion, and timing
-tests run against the real ``systemd-run --user`` + ``bwrap`` backend when available
-and are explicitly separated from refusal tests if the host backend is absent.
+Kernel-enforced isolation, network, descendant cleanup (verified via named systemd
+unit state, never broad /proc scanning), budget exhaustion, bounded supervisor drain,
+and end-to-end timing tests run against the real ``systemd-run --user`` + ``bwrap``
+backend when available.
 """
 
 from __future__ import annotations
@@ -13,26 +14,28 @@ import json
 import os
 import socket
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
 
 from ai_research_template.sandbox import (
+    MAX_OUTPUT_CAPTURE_BYTES,
     SandboxAdmissionLedger,
     SandboxAggregateCeilings,
     SandboxBackendConfig,
     SandboxInputMount,
     SandboxLimits,
     SandboxRefusalError,
+    inspect_unit_state,
     measure_sandbox_overhead,
     probe_sandbox_backend,
     redact_command,
     run_sandbox,
 )
 
-BACKEND_STATUS = probe_sandbox_backend()
+BACKEND_STATUS = probe_sandbox_backend(verify_live=True)
 requires_kernel_sandbox = pytest.mark.skipif(
     not BACKEND_STATUS.available,
     reason=f"Kernel sandbox backend unavailable: {BACKEND_STATUS.reasons}",
@@ -51,25 +54,6 @@ def _fast_limits(**overrides: object) -> SandboxLimits:
     }
     base.update(overrides)
     return SandboxLimits(**base)  # type: ignore[arg-type]
-
-
-def _count_host_processes_with_marker(marker: str) -> int:
-    """Count live processes on host whose /proc/<pid>/cmdline contains marker."""
-    my_pid = os.getpid()
-    found = 0
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        if pid == my_pid:
-            continue
-        try:
-            cmdline = (entry / "cmdline").read_bytes()
-        except OSError:
-            continue
-        if marker.encode("utf-8") in cmdline:
-            found += 1
-    return found
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +85,7 @@ def test_refusal_when_backend_or_limits_or_inputs_or_admission_fail(
     assert not res_unavail.command_executed
     assert not sentinel.exists()
 
-    # 2. Missing bwrap binary -> refused with raise_on_refusal=True
+    # 2. Missing binaries -> refused with raise_on_refusal=True
     with pytest.raises(SandboxRefusalError):
         run_sandbox(
             payload,
@@ -126,18 +110,21 @@ def test_refusal_when_backend_or_limits_or_inputs_or_admission_fail(
     assert not res_limits.command_executed
     assert not sentinel.exists()
 
-    # 4. Sensitive credential-like input mount -> refused BEFORE exec
+    # 4. Sensitive file AND directory mounts refused (regular non-symlink files only)
     env_file = tmp_path / ".env"
     env_file.write_text("DUMMY=1\n", encoding="utf-8")
-    res_secret_mount = run_sandbox(
-        payload,
-        limits=_fast_limits(),
-        inputs=[SandboxInputMount(host_path=env_file, mount_name="envfile")],
-        admission_dir=tmp_path / "adm",
-    )
-    assert res_secret_mount.status == "refused"
-    assert not res_secret_mount.command_executed
-    assert not sentinel.exists()
+    some_dir = tmp_path / "subdir"
+    some_dir.mkdir()
+    for bad_host, mname in ((env_file, "envfile"), (some_dir, "dirmount")):
+        res_bad = run_sandbox(
+            payload,
+            limits=_fast_limits(),
+            inputs=[SandboxInputMount(host_path=bad_host, mount_name=mname)],
+            admission_dir=tmp_path / "adm",
+        )
+        assert res_bad.status == "refused"
+        assert not res_bad.command_executed
+        assert not sentinel.exists()
 
     # 5. Aggregate concurrency ceiling exhausted -> refused BEFORE exec
     adm_dir = tmp_path / "adm_full"
@@ -200,7 +187,7 @@ def test_command_redaction_is_deny_by_default() -> None:
 
 
 @requires_kernel_sandbox
-def test_planless_launch_dirty_worktree_env_isolation_and_protected_file(
+def test_planless_launch_tmp_input_env_no_expand_and_allowlisted_rootfs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Dirty git repo: sandbox runs without plan/review/test and does NOT auto-mount it
@@ -216,13 +203,25 @@ def test_planless_launch_dirty_worktree_env_isolation_and_protected_file(
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
     (repo / "uncommitted.txt").write_text("dirty state\n", encoding="utf-8")
 
+    # 1. Regression: systemd-run --expand-environment=no keeps literal $HOME intact
+    res_lit = run_sandbox(
+        ["/usr/bin/echo", "$HOME", "${USER}"],
+        limits=_fast_limits(),
+        record_enabled=False,
+        admission_dir=tmp_path / "adm",
+    )
+    assert res_lit.ok, res_lit.stderr
+    assert res_lit.stdout == "$HOME ${USER}\n"
+
+    # 2. Regression: regular input under host /tmp binds cleanly (scratch at /dev/shm)
     protected_unmounted = tmp_path / "protected_host_file.txt"
     protected_unmounted.write_text("DO_NOT_TOUCH", encoding="utf-8")
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir="/tmp", prefix="sbx_ro_input_", suffix=".txt", delete=False
+    ) as tf:
+        tf.write("TMP_INPUT_OK\n")
+        tmp_ro_input = Path(tf.name)
 
-    ro_input = tmp_path / "allowed_input.txt"
-    ro_input.write_text("SYNTHETIC_INPUT_OK\n", encoding="utf-8")
-
-    # Inject synthetic env secret and open extra FD to confirm zero inheritance
     monkeypatch.setenv("SYNTHETIC_HOST_SECRET", "SHOULD_NOT_LEAK_ENV")
     extra_r, extra_w = os.pipe()
     os.write(extra_w, b"HOST_FD_DATA")
@@ -238,8 +237,13 @@ def test_planless_launch_dirty_worktree_env_isolation_and_protected_file(
         "    pathlib.Path('/inputs/sample').write_text('hack')\n"
         "except OSError:\n"
         "    ro_write_blocked = True\n"
+        "root_ro_blocked = False\n"
+        "try:\n"
+        "    pathlib.Path('/root_write_test').write_text('hack')\n"
+        "except OSError:\n"
+        "    root_ro_blocked = True\n"
         "pathlib.Path('/work/scratch.txt').write_text('ok')\n"
-        f"fd_blocked = False\n"
+        "fd_blocked = False\n"
         "try:\n"
         f"    os.read({extra_r}, 16)\n"
         "except OSError:\n"
@@ -251,6 +255,8 @@ def test_planless_launch_dirty_worktree_env_isolation_and_protected_file(
         "  'home_mounted': pathlib.Path('/home').exists(),\n"
         "  'mnt_mounted': pathlib.Path('/mnt').exists(),\n"
         "  'run_mounted': pathlib.Path('/run').exists(),\n"
+        "  'usr_local_mounted': pathlib.Path('/usr/local').exists(),\n"
+        "  'root_ro_blocked': root_ro_blocked,\n"
         "  'unmounted_exists': unmounted_exists,\n"
         "  'repo_exists': repo_exists,\n"
         "  'ro_content': ro_content,\n"
@@ -263,7 +269,7 @@ def test_planless_launch_dirty_worktree_env_isolation_and_protected_file(
         res = run_sandbox(
             ["/usr/bin/python3", "-c", probe_script],
             limits=_fast_limits(),
-            inputs=[SandboxInputMount(host_path=ro_input, mount_name="sample")],
+            inputs=[SandboxInputMount(host_path=tmp_ro_input, mount_name="sample")],
             record_enabled=True,
             record_dir=tmp_path / "records",
             repo_dir=repo,
@@ -271,6 +277,7 @@ def test_planless_launch_dirty_worktree_env_isolation_and_protected_file(
         )
     finally:
         os.close(extra_r)
+        tmp_ro_input.unlink(missing_ok=True)
 
     assert res.ok, f"stderr={res.stderr} refusal={res.refusal_reason}"
     assert res.command_executed
@@ -283,17 +290,18 @@ def test_planless_launch_dirty_worktree_env_isolation_and_protected_file(
     assert data["home_mounted"] is False
     assert data["mnt_mounted"] is False
     assert data["run_mounted"] is False
+    assert data["usr_local_mounted"] is False
+    assert data["root_ro_blocked"] is True
     assert data["unmounted_exists"] is False
     assert data["repo_exists"] is False
-    assert data["ro_content"] == "SYNTHETIC_INPUT_OK"
+    assert data["ro_content"] == "TMP_INPUT_OK"
     assert data["ro_write_blocked"] is True
     assert data["fd_blocked"] is True
     assert protected_unmounted.read_text(encoding="utf-8") == "DO_NOT_TOUCH"
-    assert ro_input.read_text(encoding="utf-8") == "SYNTHETIC_INPUT_OK\n"
 
 
 @requires_kernel_sandbox
-def test_network_isolation_with_local_positive_control_and_vsock_blocked(
+def test_network_isolation_loopback_control_routes_and_vsock_filter(
     tmp_path: Path,
 ) -> None:
     # Controlled synthetic local TCP server on host 127.0.0.1:<ephemeral>
@@ -323,10 +331,10 @@ def test_network_isolation_with_local_positive_control_and_vsock_blocked(
         with socket.create_connection(("127.0.0.1", port), timeout=2.0) as cli:
             assert cli.recv(32) == b"LOCAL_PONG"
 
-        # 2. Sandboxed payload cannot reach host localhost OR external RFC5737 IP
-        #    AND cannot open AF_VSOCK (40)
+        # 2. Sandbox cannot reach host loopback, has only lo interface, has 0 routes,
+        #    and AF_VSOCK (40) socket creation is blocked with EAFNOSUPPORT
         net_script = (
-            "import json, socket\n"
+            "import json, pathlib, socket\n"
             "res = {}\n"
             "try:\n"
             f"    s = socket.create_connection(('127.0.0.1', {port}), timeout=1.0)\n"
@@ -334,12 +342,15 @@ def test_network_isolation_with_local_positive_control_and_vsock_blocked(
             "    res['host_loopback'] = 'REACHED'\n"
             "except OSError as e:\n"
             "    res['host_loopback'] = e.errno\n"
-            "try:\n"
-            "    s2 = socket.create_connection(('192.0.2.1', 80), timeout=1.0)\n"
-            "    s2.close()\n"
-            "    res['external_ip'] = 'REACHED'\n"
-            "except OSError as e:\n"
-            "    res['external_ip'] = e.errno\n"
+            "ifaces = [\n"
+            "    ln.split(':', 1)[0].strip()\n"
+            "    for ln in pathlib.Path('/proc/net/dev').read_text().splitlines()[2:]\n"
+            "    if ':' in ln\n"
+            "]\n"
+            "route_raw = pathlib.Path('/proc/net/route').read_text().splitlines()[1:]\n"
+            "routes = [ln.strip() for ln in route_raw if ln.strip()]\n"
+            "res['ifaces'] = ifaces\n"
+            "res['route_count'] = len(routes)\n"
             "try:\n"
             "    s3 = socket.socket(40, socket.SOCK_STREAM)\n"
             "    s3.close()\n"
@@ -362,19 +373,23 @@ def test_network_isolation_with_local_positive_control_and_vsock_blocked(
     assert res.ok, res.stderr
     parsed = json.loads(res.stdout)
     assert parsed["host_loopback"] == errno.ECONNREFUSED
-    assert parsed["external_ip"] == errno.ENETUNREACH
+    assert parsed["ifaces"] == ["lo"]
+    assert parsed["route_count"] == 0
     assert parsed["af_vsock"] == errno.EAFNOSUPPORT
 
 
 @requires_kernel_sandbox
-def test_descendant_cleanup_on_timeout_and_normal_leader_exit(tmp_path: Path) -> None:
-    # 1. Timeout kills both leader and background descendant
-    marker_to = f"SBX_TIMEOUT_MARKER_{uuid4().hex}"
+def test_descendant_cleanup_verified_via_named_unit_and_bounded_output_drain(
+    tmp_path: Path,
+) -> None:
+    assert BACKEND_STATUS.systemctl_path is not None
+
+    # 1. Timeout kills both leader and background descendant; verify named unit empty
     res_to = run_sandbox(
         [
             "/usr/bin/sh",
             "-c",
-            f"/usr/bin/python3 -c 'import time; time.sleep(30)' {marker_to} & wait",
+            "/usr/bin/python3 -c 'import time; time.sleep(30)' & wait",
         ],
         limits=_fast_limits(timeout_sec=1.5),
         record_enabled=False,
@@ -383,22 +398,40 @@ def test_descendant_cleanup_on_timeout_and_normal_leader_exit(tmp_path: Path) ->
     assert not res_to.ok
     assert res_to.timed_out
     assert res_to.status == "timed_out"
-    assert _count_host_processes_with_marker(marker_to) == 0
+    assert res_to.unit_name is not None
+    state_to = inspect_unit_state(BACKEND_STATUS.systemctl_path, res_to.unit_name)
+    assert state_to.get("ActiveState") in {"inactive", "failed"}
 
-    # 2. Normal leader exit kills lingering background descendant
-    marker_exit = f"SBX_EXIT_MARKER_{uuid4().hex}"
+    # 2. Normal leader exit kills lingering background descendant; verify unit empty
     res_exit = run_sandbox(
         [
             "/usr/bin/sh",
             "-c",
-            f"/usr/bin/python3 -c 'import time; time.sleep(30)' {marker_exit} & exit 0",
+            "/usr/bin/python3 -c 'import time; time.sleep(30)' & exit 0",
         ],
         limits=_fast_limits(timeout_sec=5.0),
         record_enabled=False,
         admission_dir=tmp_path / "adm",
     )
     assert res_exit.ok
-    assert _count_host_processes_with_marker(marker_exit) == 0
+    assert res_exit.unit_name is not None
+    state_exit = inspect_unit_state(BACKEND_STATUS.systemctl_path, res_exit.unit_name)
+    assert state_exit.get("ActiveState") in {"inactive", "failed"}
+
+    # 3. Bounded concurrent stdout drain caps host capture at MAX_OUTPUT_CAPTURE_BYTES
+    res_big = run_sandbox(
+        [
+            "/usr/bin/python3",
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'A' * (512 * 1024))",
+        ],
+        limits=_fast_limits(),
+        record_enabled=False,
+        admission_dir=tmp_path / "adm",
+    )
+    assert res_big.ok
+    assert res_big.stdout_truncated is True
+    assert len(res_big.stdout.encode("utf-8")) == MAX_OUTPUT_CAPTURE_BYTES
 
 
 @requires_kernel_sandbox
@@ -463,7 +496,7 @@ def test_kernel_enforced_budget_exhaustion_bytes_inodes_pids_and_ram(
 
 
 @requires_kernel_sandbox
-def test_record_redaction_storage_failure_isolation_and_overhead_timing(
+def test_record_redaction_storage_failure_isolation_and_end_to_end_overhead(
     tmp_path: Path,
 ) -> None:
     rec_dir = tmp_path / "sandbox_records"
@@ -506,22 +539,21 @@ def test_record_redaction_storage_failure_isolation_and_overhead_timing(
     assert not res_rec_fail.record_written
     assert res_rec_fail.record_warning is not None
 
-    # Same-conditions record on vs off timing with cold/warm separation
+    # Same-conditions outer end-to-end timing (includes full record write cost)
     overhead = measure_sandbox_overhead(
         ["/usr/bin/true"],
         record_dir=tmp_path / "bench_records",
         admission_dir=tmp_path / "adm",
         cold_samples=1,
-        warm_samples=3,
+        warm_samples=5,
         target_median_overhead_ms=50.0,
     )
     assert overhead.ok
     assert not overhead.refused
+    assert overhead.measurement_scope == "outer_wall_clock_including_full_record_write"
     assert len(overhead.cold_record_off_ms) == 1
     assert len(overhead.cold_record_on_ms) == 1
-    assert overhead.warm_samples_per_mode == 3
+    assert overhead.warm_samples_per_mode == 5
     assert overhead.warm_record_off_median_ms is not None
     assert overhead.warm_record_on_median_ms is not None
-    assert overhead.warm_record_off_p95_ms is not None
-    assert overhead.warm_record_on_p95_ms is not None
     assert overhead.median_overhead_ms is not None

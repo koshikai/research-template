@@ -41,23 +41,26 @@
   7. `input_refs`（固定パスと 64 桁 SHA-256 の一覧）
   8. `authorization`（`run_mode` とは独立した明示承認: `authorized_by`, `authorized_utc`, `policy_id`）
 - `run_mode == "confirmation"` から承認を推測しない。
-- 権威ある実験ポリシーが `frozen` または `denied` の場合は常に拒否する。権威ポリシーが欠落している場合は拒否するか、明示的合成フィクスチャ専用モード（`fixture_only`）以外での実行を許さない。
+- 権威ある実験ポリシーが `frozen` または `denied` の場合は常に拒否する。
+- 信頼された外部ポリシー権威アダプタが未接続のオフライン環境では、呼び出し側が構築した `ExperimentPolicy`（既定 `authoritative=False`）や `ConfirmationAuthorization`（既定 `approved=False`）を信頼された権威とはみなさず、実行は明示ラベル付き合成フィクスチャ専用（`allow_fixture_only=True`, `is_synthetic_fixture=True`, `execution_scope="synthetic_fixture_only"`）に限定する。
+- 同一プロセス内の `verify_run` は整合性チェック（`in_process_integrity_check_only_not_independent_review`）であり、独立レビュー/独立検証レシートとは区別する。
 
 ### 2.3 Promotion（昇格計画生成）
 
-- `promote_run_to_plan` は、不変な元 run ディレクトリを一切変更せず（バイト同一を維持）、元 `run_id`・利用可能な固定参照（`executing_commit`, `source_sha`, `manifest_sha256`, 成果物ハッシュ）・元 `run_mode` を参照する**新規の計画ドラフト**（Markdown + JSON）を作成する。
+- `promote_run_to_plan` は、不変な元 run ディレクトリまたは軽量 Sandbox 記録 JSON を一切変更せず（バイト同一を維持）、元 `run_id`・利用可能な固定参照（`executing_commit`, `source_sha`, `manifest_sha256` または `record_sha256`, 成果物ハッシュ）・元 `run_mode` を参照する**新規の計画ドラフト**（Markdown + JSON）を原子的・排他的（一時ファイル + `os.link`）に作成する。
+- Sandbox 記録からの昇格は `Sandbox -> Exploration` ドラフトのみ許可し、コマンド文字列・生出力・内部メタデータは一切転載しない。
 - Promotion はコード実行・公開・自動承認・証拠昇格を一切行わない。
 
 ## 3. オフライン MathKB / Research Hub 共通受入判定と静的 Web ビュー
 
 ### 3.1 共通受入判定（`check_corpus_admission`）
 
-MathKB JSONL 出力、読み取り専用モック MCP、Research Hub マニフェスト/ビュー、および静的 Web ビュー生成は、新規候補の本文読み取り・要約・出力・検索索引投入の**前**に共通受入判定を実行する。
+MathKB JSONL 出力、読み取り専用モック MCP、Research Hub マニフェスト/ビュー（`entry`, `recent_changes`, `proof_states`, `sources`, `selected_aggregates`, `experiments` の入れ子構造を含む再帰検査）、および静的 Web ビュー生成は、新規候補の本文読み取り・要約・出力・検索索引投入の**前**に共通受入判定を実行する。
 
-- `run_mode == "sandbox"` はいかなる場合も拒否する（`approved=true` や `record_category="research"` の偽装を含む）。
-- 未承認（`approved != true`）、未検証または偽装されたメタデータ（不正 `run_mode`、不正 SHA、禁止パス `outputs/`・`raw/`・`logs/`・`sandbox/`・`docs/templates/`・`docs/examples/`、秘密パターン）を拒否する。
+- `run_mode == "sandbox"` はいかなる場合も拒否する（`approved=true` や `record_category="research"` の偽装・入れ子タグを含む）。
+- 厳格な新規 Confirmation チャネル（`export_confirmation_mathkb_jsonl` / `target_corpus="confirmation_strict"`）は `run_mode == "confirmation"`、明示承認、固定 40 桁 `commit_sha`、必須 64 桁 `blob_sha256`、および独立プロセスの検証レシート（`verification_receipt`）をすべて必須とする。
+- 旧記録（`run_mode` 欠落）は `run_mode = "unknown"` として明確に区別された互換経路（`corpus_tier="legacy_compat"`）にのみ保持し、`confirmation` へ再分類したり `layer` から `run_mode` を推測したりしない。
 - 承認済み `exploration` 記録は、固定 40 桁 `commit_sha` + 検証済み `blob_sha256` + 明示承認を満たす場合に限り、`confirmation` とは**明示的に分離された**成果物・索引・ビューへ収容する。
-- `run_mode` 欠落の旧記録は `"unknown"` として扱い、`layer` から `run_mode` を推測しない。
 - 本番 MathKB / Hub への接続・変更は行わない。
 
 ### 3.2 オフライン静的 Web ビュー（`static_view.py`）
@@ -71,24 +74,26 @@ MathKB JSONL 出力、読み取り専用モック MCP、Research Hub マニフ�
 ### 4.1 設計原則
 
 - 計画・レビュー・テスト・Lean 不要で、任意の 1 ローカル CLI コマンド（`argv`）を隔離実行できる。
-- dirty worktree でも実行可能だが、リポジトリ全体・`$HOME`・`.git/config` 等を自動マウントしない。必要な非秘密入力のみを明示的に読み取り専用マウント（`/inputs/<name>`）する。
-- 既存の全データを保護し、新規の専用書き込み領域（カーネル強制 `tmpfs`）のみを提供する。未管理の永続出力をホストへ残さない。
-- 環境変数・資格情報・ホストソケット・ファイルディスクリプタを継承しない（`bwrap --clearenv` + 最小環境 + `systemd-run --user` 経由起動 + `stdin=DEVNULL`）。
-- 既定で外向き通信を遮断する（`bwrap --unshare-net` により独立 loopback のみ）。ホスト user bus（`/run/user/...`）および Windows interop（`/mnt/*`, `/run/WSL`）をマウントしない。
-- `systemd-run --user` の `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` により `AF_VSOCK`・`AF_PACKET` 等の不要なアドレスファミリをカーネル seccomp で遮断する。
-- `bwrap --unshare-user --unshare-pid --unshare-net --unshare-ipc --unshare-uts --unshare-cgroup --disable-userns --die-with-parent --new-session` により、ペイロードによる制限変更やネスト userns 作成を防ぐ。
+- dirty worktree でも実行可能だが、リポジトリ全体・`$HOME`・`.git/config` 等を自動マウントしない。明示指定された非秘密の通常ファイル（非シンボリックリンク・非ディレクトリ・非ソケット・非デバイス）のみを読み取り専用マウント（`/inputs/<name>`）する。
+- 最小 allowlist OS ランタイム（`/usr/bin`, `/usr/lib`, 任意 `/usr/lib64` およびシンボリックリンク。`/usr/local`, `/etc`, `/home`, `/run`, `/mnt`, `/var` は除外）と `bwrap --remount-ro /` によりルートを読み取り専用化し、書き込み可能 FS は単一のカーネル強制 tmpfs（`TemporaryFileSystem=/dev/shm:size=...,nr_inodes=...` を `/work` と `/tmp` へバインド、ホスト `/tmp` 入力と競合しない）のみに限定する。
+- `systemd-run --user --expand-environment=no` と `bwrap --clearenv` により、引数内 `$VAR` 展開・環境変数・資格情報・ホストソケット・FD の継承を遮断する。
+- 既定で外向き通信を遮断し（`bwrap --unshare-net` により独立 loopback のみ・経路ゼロ）、`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`、`LockPersonality=yes`、`RestrictRealtime=yes`、`SystemCallArchitectures=native` により不要なアドレスファミリ（`AF_VSOCK` 等）および syscall 経路を遮断する。
+- ペイロード起動前に信頼済みプローブで実効制限・tmpfs・read-only root・経路・フィルタを検証し、失敗時は `command_executed=false` で fail-closed 拒否する。
+- ホスト側 supervisor は stdout/stderr を上限 64 KiB で並行ドレイン・破棄し、大量出力による無制限バッファ増大を防ぐ。
+- 全 CLI 実行は単一のユーザー専有総量制御台帳（非シンボリックリンク・同一 UID・`0700`）を共有し、タイムアウト・終了時に transient unit の非活性・子孫消滅を確認してから容量を解放する。
+- オーバーヘッド計測は `run_sandbox` の外側の実壁時計（記録書き込み完了を含む完全コスト）で測定し、cold（個別値）と warm（中央値・p95）を分離報告する。
 
 ### 4.2 資源上限と同時実行総量制御
 
-ホスト実測前提（論理 12 コア、RAM 24034 MiB、cgroup v2 / systemd 259 / bubblewrap 0.11.1）に基づく保守的プロファイルと上限:
+ホスト実測前提（論理 12 CPU、RAM 24034 MiB、cgroup v2 / systemd 259 / bubblewrap 0.11.1）に基づく保守的プロファイルと上限:
 
 | プロファイル | CPU 上限 | RAM 上限（Swap=0） | PID 上限 | 経過時間上限 | Scratch バイト上限 | Scratch inode 上限 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `quick`（既定） | 2 コア（`200%`） | 2048 MiB | 64 | 300 秒（5 分） | 256 MiB | 4096 |
-| `standard` | 4 コア（`400%`） | 8192 MiB | 128 | 1800 秒（30 分） | 1024 MiB | 16384 |
-| 単一実行上限 | 4 コア | 8192 MiB | 256 | 1800 秒 | 1024 MiB | 32768 |
+| `quick`（既定） | 2 CPU（`200%`） | 2048 MiB | 64 | 300 秒（5 分） | 256 MiB | 4096 |
+| `standard` | 4 CPU（`400%`） | 8192 MiB | 128 | 1800 秒（30 分） | 1024 MiB | 16384 |
+| 単一実行上限 | 4 CPU | 8192 MiB | 256 | 1800 秒 | 1024 MiB | 32768 |
 
-- 同時実行総量制御（`flock` 台帳 + 生存 PID 検証）: 最大同時実行 4、合計 CPU 6.0 コア、合計 RAM 10240 MiB、合計 Scratch 2048 MiB。超過時はペイロード起動前に拒否する。
+- 同時実行総量制御（`flock` 台帳 + 生存 PID 検証）: 最大同時実行 4、合計 CPU 6.0、合計 RAM 10240 MiB、合計 Scratch 2048 MiB。超過時はペイロード起動前に拒否する。
 - 全上限は exec 前の新規 transient cgroup v2（`CPUQuota`, `MemoryMax`, `MemorySwapMax=0`, `TasksMax`, `RuntimeMaxSec`, `TemporaryFileSystem=/tmp:size=...,nr_inodes=...`, `KillMode=control-group`, `OOMPolicy=kill`, `SendSIGKILL=yes`）で子孫プロセス全体へカーネル強制する。
 - 隔離バックエンドまたはいずれかの境界・上限が利用不可の場合は**起動前に安全拒否（fail-closed）**し、素の `subprocess` へフォールバックしない。
 - タイムアウトまたは親リーダー終了時に cgroup 全体（全子孫プロセス）を停止・回収する。

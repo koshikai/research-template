@@ -2,17 +2,29 @@
 
 Security & resource boundary summary:
 - Launches arbitrary single local CLI argv inside ``systemd-run --user`` transient
-  cgroup v2 service + ``bwrap`` namespaces (user, pid, net, ipc, uts, cgroup) with
-  ``--disable-userns``, ``--die-with-parent``, ``--new-session``, ``--clearenv``.
+  cgroup v2 service (``--expand-environment=no``) + ``bwrap`` namespaces (user, pid,
+  net, ipc, uts, cgroup) with ``--disable-userns``, ``--die-with-parent``,
+  ``--new-session``, ``--clearenv``, and ``--remount-ro /``.
+- Allowlisted minimal read-only OS runtime (``/usr/bin``, ``/usr/lib``, optional
+  ``/usr/lib64`` + symlinks; excludes ``/usr/local``, ``/etc``, ``/home``, ``/run``,
+  ``/mnt``, ``/var``).
+- Explicit nonsecret regular non-symlink input files only (no bind-mounted host
+  directories, sockets, FIFOs, or devices).
 - Kernel-enforced limits across all descendants:
   ``CPUQuota``, ``MemoryMax``, ``MemorySwapMax=0``, ``TasksMax``, ``RuntimeMaxSec``,
-  ``TemporaryFileSystem=/tmp:size=...,nr_inodes=...`` (multi-process scratch bytes
-  and bounded inodes), ``RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK``,
-  ``KillMode=control-group``, ``OOMPolicy=kill``, ``SendSIGKILL=yes``.
-- Fail-closed: refuses BEFORE payload exec if any backend, boundary, limit, input
-  check, or aggregate concurrency ceiling fails. Never falls back to naked subprocess.
-- Best-effort independent metadata recording with deny-by-default command redaction
-  (never persists raw argv, raw cmdline, or raw stdout/stderr).
+  ``TemporaryFileSystem=/dev/shm:size=...,nr_inodes=...`` (single accounted writable
+  scratch FS bound to ``/work`` and ``/tmp`` without clobbering host ``/tmp`` inputs),
+  ``RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK``,
+  ``LockPersonality=yes``, ``RestrictRealtime=yes``,
+  ``SystemCallArchitectures=native``, ``KillMode=control-group``, ``OOMPolicy=kill``,
+  ``SendSIGKILL=yes``.
+- Trusted pre-exec backend check verifies effective per-unit cgroup limits, bounded
+  tmpfs, read-only root, network isolation, and address-family seccomp filter before
+  executing any user payload. Fails closed (``command_executed=False``) on setup or
+  backend failure; never falls back to naked subprocess.
+- Bounded concurrent supervisor drain caps host stdout/stderr memory at 64 KiB.
+- Shared per-user aggregate admission ledger (non-symlink, same-UID, mode 0700)
+  confirms transient unit inactivity/descendant termination before releasing capacity.
 """
 
 from __future__ import annotations
@@ -24,13 +36,15 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 from uuid import uuid4
 
 from ai_research_template.contracts import RunMode
@@ -46,6 +60,7 @@ MAX_SCRATCH_MIB = 1024
 MAX_SCRATCH_INODES = 32768
 MAX_OUTPUT_CAPTURE_BYTES = 65536
 MAX_RESULTS_PATH_CHARS = 240
+SCRATCH_HOST_MOUNTPOINT = "/dev/shm"
 
 DEFAULT_AGGREGATE_MAX_RUNS = 4
 DEFAULT_AGGREGATE_MAX_CPU_CORES = 6.0
@@ -71,6 +86,9 @@ SENSITIVE_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".kdbx"})
 FORBIDDEN_MOUNT_ROOTS = frozenset(
     {"/", "/etc", "/proc", "/sys", "/dev", "/run", "/mnt", "/root", "/var"}
 )
+
+_LIVE_VERIFY_CACHE: dict[tuple[str, str, str, str], tuple[bool, str | None]] = {}
+_LIVE_VERIFY_LOCK = threading.Lock()
 
 
 class SandboxRefusalError(PermissionError):
@@ -136,7 +154,7 @@ class SandboxAggregateCeilings:
 
 @dataclass(frozen=True)
 class SandboxInputMount:
-    """Explicit nonsecret read-only input mounted at ``/inputs/<name>``."""
+    """Explicit nonsecret regular-file read-only mount at ``/inputs/<name>``."""
 
     host_path: Path
     mount_name: str
@@ -163,6 +181,7 @@ class SandboxBackendStatus:
     systemctl_path: str | None
     cgroup_v2: bool
     systemd_user_ready: bool
+    live_verified: bool = False
     reasons: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -173,6 +192,7 @@ class SandboxBackendStatus:
             "systemctl_path": self.systemctl_path,
             "cgroup_v2": self.cgroup_v2,
             "systemd_user_ready": self.systemd_user_ready,
+            "live_verified": self.live_verified,
             "reasons": list(self.reasons),
         }
 
@@ -194,8 +214,11 @@ class SandboxResult:
     command_redacted: dict[str, Any]
     limits: dict[str, Any]
     git_state: dict[str, Any]
+    unit_name: str | None = None
     stdout: str = ""
     stderr: str = ""
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
     refusal_reason: str | None = None
     record_written: bool = False
     results_path: str | None = None
@@ -207,18 +230,26 @@ class SandboxResult:
             "schema_version": 1,
             "sandbox_id": self.sandbox_id,
             "run_mode": self.run_mode,
+            "unit_name": self.unit_name,
             "status": self.status,
             "ok": self.ok,
             "command_executed": self.command_executed,
             "returncode": self.returncode,
             "timed_out": self.timed_out,
             "elapsed_ms": round(self.elapsed_ms, 3),
+            "stdout_truncated": self.stdout_truncated,
+            "stderr_truncated": self.stderr_truncated,
             "command": dict(self.command_redacted),
             "limits": dict(self.limits),
             "git_state": dict(self.git_state),
             "refusal_reason": self.refusal_reason,
             "results_path": self.results_path,
         }
+
+
+def default_admission_dir() -> Path:
+    """Return the single trusted per-user shared aggregate admission directory."""
+    return Path("/tmp") / f"ai-research-sandbox-admission-{os.getuid()}"
 
 
 def redact_command(argv: Sequence[str]) -> dict[str, Any]:
@@ -307,7 +338,11 @@ def validate_sandbox_limits(limits: SandboxLimits) -> list[str]:
 def validate_input_mounts(
     inputs: Sequence[SandboxInputMount],
 ) -> tuple[list[tuple[Path, str]], list[str]]:
-    """Validate explicit read-only nonsecret input mounts (no auto repo/home mount)."""
+    """Validate explicit nonsecret regular non-symlink input files only.
+
+    Directories, symlinks, sockets, FIFOs, and device nodes are refused to prevent
+    hiding sockets or credentials inside a bind-mounted tree.
+    """
     resolved_mounts: list[tuple[Path, str]] = []
     errors: list[str] = []
     seen_names: set[str] = set()
@@ -326,15 +361,36 @@ def validate_input_mounts(
         seen_names.add(mount.mount_name)
 
         raw_path = Path(mount.host_path)
-        if raw_path.is_symlink():
-            errors.append(f"Symlink input mount is not allowed: {raw_path}")
-            continue
-        if not raw_path.exists():
+        try:
+            st = os.lstat(raw_path)
+        except OSError:
             errors.append(f"Input mount does not exist: {raw_path}")
             continue
+        if stat.S_ISLNK(st.st_mode):
+            errors.append(f"Symlink input mount is not allowed: {raw_path}")
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            errors.append(
+                f"Only regular files may be mounted (no dirs/sockets/devices): "
+                f"{raw_path}"
+            )
+            continue
+
         canonical = raw_path.resolve()
-        if str(canonical) in FORBIDDEN_MOUNT_ROOTS or canonical == home_resolved:
-            errors.append(f"Broad/system host path cannot be mounted: {canonical}")
+        if str(canonical).startswith(SCRATCH_HOST_MOUNTPOINT + "/"):
+            errors.append(
+                f"Input path conflicts with scratch mountpoint "
+                f"{SCRATCH_HOST_MOUNTPOINT}: {canonical}"
+            )
+            continue
+        if (
+            any(
+                str(canonical) == root or str(canonical).startswith(root + "/")
+                for root in (FORBIDDEN_MOUNT_ROOTS - {"/"})
+            )
+            or canonical == home_resolved
+        ):
+            errors.append(f"System/broad host path cannot be mounted: {canonical}")
             continue
         if any(part in SENSITIVE_PATH_PARTS for part in canonical.parts):
             errors.append(f"Sensitive/secret path cannot be mounted: {canonical}")
@@ -352,8 +408,233 @@ def validate_input_mounts(
     return resolved_mounts, errors
 
 
+def _build_bwrap_args(
+    bwrap_path: str,
+    argv: Sequence[str],
+    mounts: Sequence[tuple[Path, str]],
+) -> list[str]:
+    """Build minimal allowlisted OS runtime + remount-ro / + single scratch FS."""
+    cmd: list[str] = [
+        bwrap_path,
+        "--dir",
+        "/usr",
+        "--ro-bind",
+        "/usr/bin",
+        "/usr/bin",
+        "--ro-bind",
+        "/usr/lib",
+        "/usr/lib",
+    ]
+    if Path("/usr/lib64").is_dir() and not Path("/usr/lib64").is_symlink():
+        cmd.extend(["--ro-bind", "/usr/lib64", "/usr/lib64"])
+
+    for sys_link, default_target in (
+        ("/bin", "usr/bin"),
+        ("/lib", "usr/lib"),
+        ("/lib64", "usr/lib64"),
+    ):
+        p = Path(sys_link)
+        if p.is_symlink():
+            cmd.extend(["--symlink", os.readlink(p), sys_link])
+        elif p.is_dir():
+            cmd.extend(["--ro-bind", sys_link, sys_link])
+        else:
+            cmd.extend(["--symlink", default_target, sys_link])
+
+    # Single kernel-enforced scratch tmpfs (mounted at /dev/shm by systemd-run)
+    # bound to both /work and /tmp so total scratch bytes & inodes are accounted once
+    # and host /tmp remains visible for explicit input mounts.
+    cmd.extend(
+        [
+            "--bind",
+            SCRATCH_HOST_MOUNTPOINT,
+            "/work",
+            "--bind",
+            SCRATCH_HOST_MOUNTPOINT,
+            "/tmp",
+        ]
+    )
+
+    if mounts:
+        cmd.extend(["--dir", "/inputs"])
+        for host_path, mount_name in mounts:
+            cmd.extend(["--ro-bind", str(host_path), f"/inputs/{mount_name}"])
+
+    cmd.extend(
+        [
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-net",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-cgroup",
+            "--disable-userns",
+            "--die-with-parent",
+            "--new-session",
+            "--hostname",
+            "sandbox",
+            "--chdir",
+            "/work",
+            "--clearenv",
+            "--setenv",
+            "PATH",
+            "/usr/bin:/bin",
+            "--setenv",
+            "HOME",
+            "/work",
+            "--setenv",
+            "TMPDIR",
+            "/tmp",
+            "--setenv",
+            "LANG",
+            "C.UTF-8",
+            "--setenv",
+            "LC_ALL",
+            "C.UTF-8",
+            "--remount-ro",
+            "/",
+            "--",
+            *argv,
+        ]
+    )
+    return cmd
+
+
+def _build_systemd_command(
+    backend: SandboxBackendStatus,
+    unit_name: str,
+    limits: SandboxLimits,
+    bwrap_cmd: list[str],
+) -> list[str]:
+    assert backend.systemd_run_path is not None
+    cpu_pct = max(10, round(limits.cpu_cores * 100))
+    runtime_max = max(1, math.ceil(limits.timeout_sec))
+    tmpfs_spec = (
+        f"{SCRATCH_HOST_MOUNTPOINT}:size={limits.scratch_mib}M,"
+        f"nr_inodes={limits.scratch_inodes}"
+    )
+    return [
+        backend.systemd_run_path,
+        "--user",
+        "--wait",
+        "--pipe",
+        "--collect",
+        "--quiet",
+        "--expand-environment=no",
+        f"--unit={unit_name}",
+        f"--property=CPUQuota={cpu_pct}%",
+        f"--property=MemoryMax={limits.memory_mib}M",
+        "--property=MemorySwapMax=0",
+        f"--property=TasksMax={limits.pids}",
+        f"--property=RuntimeMaxSec={runtime_max}",
+        f"--property=TemporaryFileSystem={tmpfs_spec}",
+        "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+        "--property=LockPersonality=yes",
+        "--property=RestrictRealtime=yes",
+        "--property=SystemCallArchitectures=native",
+        "--property=KillMode=control-group",
+        "--property=SendSIGKILL=yes",
+        "--property=TimeoutStopSec=3",
+        "--property=OOMPolicy=kill",
+        "--",
+        *bwrap_cmd,
+    ]
+
+
+def _verify_live_backend(backend: SandboxBackendStatus) -> tuple[bool, str | None]:
+    """Trusted pre-exec verification of effective cgroup limits, tmpfs, net, filter."""
+    assert backend.bwrap_path is not None
+    assert backend.systemd_run_path is not None
+    assert backend.systemctl_path is not None
+    cache_key = (
+        backend.bwrap_path,
+        backend.systemd_run_path,
+        backend.systemctl_path,
+        str(SCRATCH_HOST_MOUNTPOINT),
+    )
+    with _LIVE_VERIFY_LOCK:
+        cached = _LIVE_VERIFY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    probe_limits = SandboxLimits(
+        profile="quick",
+        cpu_cores=0.5,
+        memory_mib=128,
+        pids=16,
+        timeout_sec=5.0,
+        scratch_mib=2,
+        scratch_inodes=64,
+    )
+    unit_name = f"ai-research-probe-{uuid4().hex[:8]}.service"
+    # Verify inside the transient unit (before payload) that:
+    # 1. /work is bounded tmpfs (bytes <= 2MiB, inodes <= 64)
+    # 2. / is read-only (writing /probe_ro fails)
+    # 3. /usr/local is not mounted
+    # 4. /proc/net/route has no routes (isolated netns)
+    # 5. AF_VSOCK (40) is blocked with EAFNOSUPPORT
+    probe_code = (
+        "import errno, os, pathlib, socket, sys\n"
+        "st = os.statvfs('/work')\n"
+        "assert st.f_blocks * st.f_frsize <= 2 * 1024 * 1024 + 65536\n"
+        "assert 16 <= st.f_files <= 64\n"
+        "assert not pathlib.Path('/usr/local').exists()\n"
+        "try:\n"
+        "    open('/ro_check', 'w').close()\n"
+        "    sys.exit(21)\n"
+        "except OSError:\n"
+        "    pass\n"
+        "route_lines = pathlib.Path('/proc/net/route').read_text().splitlines()[1:]\n"
+        "routes = [ln for ln in route_lines if ln.strip()]\n"
+        "assert len(routes) == 0\n"
+        "try:\n"
+        "    s = socket.socket(40, socket.SOCK_STREAM)\n"
+        "    s.close()\n"
+        "    sys.exit(22)\n"
+        "except OSError as e:\n"
+        "    assert e.errno == errno.EAFNOSUPPORT\n"
+        "print('LIVE_PROBE_OK')\n"
+    )
+    bwrap_cmd = _build_bwrap_args(
+        backend.bwrap_path, ["/usr/bin/python3", "-c", probe_code], ()
+    )
+    full_cmd = _build_systemd_command(backend, unit_name, probe_limits, bwrap_cmd)
+    try:
+        res = subprocess.run(
+            full_cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            close_fds=True,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        _force_stop_unit(backend.systemctl_path, unit_name)
+        return False, f"Trusted pre-exec sandbox probe failed: {exc}"
+    finally:
+        _force_stop_unit(backend.systemctl_path, unit_name)
+
+    if res.returncode != 0 or "LIVE_PROBE_OK" not in res.stdout:
+        err_snip = (res.stderr or "").strip()[:200]
+        return (
+            False,
+            f"Trusted pre-exec sandbox probe failed (rc={res.returncode}): {err_snip}",
+        )
+
+    with _LIVE_VERIFY_LOCK:
+        _LIVE_VERIFY_CACHE[cache_key] = (True, None)
+    return True, None
+
+
 def probe_sandbox_backend(
     config: SandboxBackendConfig | None = None,
+    *,
+    verify_live: bool = False,
 ) -> SandboxBackendStatus:
     """Probe bwrap, systemd-run --user, systemctl --user, and cgroup v2 readiness."""
     cfg = config or SandboxBackendConfig()
@@ -366,6 +647,7 @@ def probe_sandbox_backend(
             systemctl_path=None,
             cgroup_v2=False,
             systemd_user_ready=False,
+            live_verified=False,
             reasons=[cfg.force_unavailable_reason],
         )
 
@@ -411,15 +693,28 @@ def probe_sandbox_backend(
         except (subprocess.TimeoutExpired, OSError) as exc:
             reasons.append(f"systemd --user probe failed: {exc}")
 
-    return SandboxBackendStatus(
+    base_status = SandboxBackendStatus(
         available=not reasons,
         bwrap_path=bwrap,
         systemd_run_path=systemd_run,
         systemctl_path=systemctl,
         cgroup_v2=cgroup_v2,
         systemd_user_ready=systemd_user_ready,
+        live_verified=False,
         reasons=reasons,
     )
+    if not base_status.available or not verify_live:
+        return base_status
+
+    live_ok, live_err = _verify_live_backend(base_status)
+    if not live_ok:
+        return replace(
+            base_status,
+            available=False,
+            live_verified=False,
+            reasons=[*base_status.reasons, live_err or "live verification failed"],
+        )
+    return replace(base_status, live_verified=True)
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -432,18 +727,34 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
+def _validate_trusted_admission_dir(ledger_dir: Path) -> str | None:
+    """Fail-closed validation of per-user admission directory ownership & safety."""
+    if ledger_dir.is_symlink():
+        return f"Admission directory must not be a symlink: {ledger_dir}"
+    if ledger_dir.exists():
+        try:
+            st = os.lstat(ledger_dir)
+        except OSError as exc:
+            return f"Cannot stat admission directory {ledger_dir}: {exc}"
+        if not stat.S_ISDIR(st.st_mode):
+            return f"Admission path is not a directory: {ledger_dir}"
+        if st.st_uid != os.getuid():
+            return f"Admission directory owned by untrusted uid {st.st_uid}"
+    return None
+
+
 class SandboxAdmissionLedger:
-    """File-locked aggregate concurrency and resource admission controller."""
+    """File-locked shared per-user aggregate concurrency & resource admission ledger."""
 
     def __init__(
         self,
-        ledger_dir: Path,
+        ledger_dir: Path | None = None,
         ceilings: SandboxAggregateCeilings | None = None,
     ) -> None:
-        self._dir = ledger_dir
+        self._dir = ledger_dir if ledger_dir is not None else default_admission_dir()
         self._ceilings = ceilings or SandboxAggregateCeilings()
-        self._lock_path = ledger_dir / ".sandbox-admission.lock"
-        self._state_path = ledger_dir / "active_runs.json"
+        self._lock_path = self._dir / ".sandbox-admission.lock"
+        self._state_path = self._dir / "active_runs.json"
 
     def _load_active_unlocked(self) -> dict[str, dict[str, Any]]:
         if not self._state_path.is_file():
@@ -471,46 +782,56 @@ class SandboxAdmissionLedger:
         )
         os.replace(tmp, self._state_path)
 
+    def _check_ceilings(
+        self, active: dict[str, dict[str, Any]], limits: SandboxLimits
+    ) -> str | None:
+        used_runs = len(active)
+        used_cpu = sum(float(v.get("cpu_cores", 0.0)) for v in active.values())
+        used_mem = sum(int(v.get("memory_mib", 0)) for v in active.values())
+        used_scratch = sum(int(v.get("scratch_mib", 0)) for v in active.values())
+        c = self._ceilings
+        if used_runs + 1 > c.max_concurrent_runs:
+            return (
+                f"Aggregate concurrent sandbox limit exceeded "
+                f"({used_runs}/{c.max_concurrent_runs})"
+            )
+        if used_cpu + limits.cpu_cores > c.max_cpu_cores + 1e-9:
+            return (
+                f"Aggregate CPU ceiling exceeded "
+                f"({used_cpu + limits.cpu_cores:.1f} > {c.max_cpu_cores:.1f})"
+            )
+        if used_mem + limits.memory_mib > c.max_memory_mib:
+            return (
+                f"Aggregate RAM ceiling exceeded "
+                f"({used_mem + limits.memory_mib} > {c.max_memory_mib} MiB)"
+            )
+        if used_scratch + limits.scratch_mib > c.max_scratch_mib:
+            return (
+                f"Aggregate scratch ceiling exceeded "
+                f"({used_scratch + limits.scratch_mib} > {c.max_scratch_mib} MiB)"
+            )
+        return None
+
     def acquire(
         self, sandbox_id: str, limits: SandboxLimits
     ) -> tuple[bool, str | None]:
         """Atomically admit a Sandbox run if aggregate ceilings allow it."""
-        self._dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        dir_err = _validate_trusted_admission_dir(self._dir)
+        if dir_err is not None:
+            return False, dir_err
+        try:
+            self._dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(self._dir, 0o700)
+        except OSError as exc:
+            return False, f"Cannot prepare trusted admission directory: {exc}"
+
+        fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             active = self._load_active_unlocked()
-            used_runs = len(active)
-            used_cpu = sum(float(v.get("cpu_cores", 0.0)) for v in active.values())
-            used_mem = sum(int(v.get("memory_mib", 0)) for v in active.values())
-            used_scratch = sum(int(v.get("scratch_mib", 0)) for v in active.values())
-
-            c = self._ceilings
-            if used_runs + 1 > c.max_concurrent_runs:
-                return (
-                    False,
-                    f"Aggregate concurrent sandbox limit exceeded "
-                    f"({used_runs}/{c.max_concurrent_runs})",
-                )
-            if used_cpu + limits.cpu_cores > c.max_cpu_cores + 1e-9:
-                return (
-                    False,
-                    f"Aggregate CPU ceiling exceeded "
-                    f"({used_cpu + limits.cpu_cores:.1f} > {c.max_cpu_cores:.1f})",
-                )
-            if used_mem + limits.memory_mib > c.max_memory_mib:
-                return (
-                    False,
-                    f"Aggregate RAM ceiling exceeded "
-                    f"({used_mem + limits.memory_mib} > {c.max_memory_mib} MiB)",
-                )
-            if used_scratch + limits.scratch_mib > c.max_scratch_mib:
-                return (
-                    False,
-                    f"Aggregate scratch ceiling exceeded "
-                    f"({used_scratch + limits.scratch_mib} > "
-                    f"{c.max_scratch_mib} MiB)",
-                )
+            ceiling_err = self._check_ceilings(active, limits)
+            if ceiling_err is not None:
+                return False, ceiling_err
 
             active[sandbox_id] = {
                 "supervisor_pid": os.getpid(),
@@ -529,9 +850,9 @@ class SandboxAdmissionLedger:
 
     def release(self, sandbox_id: str) -> None:
         """Release an admitted Sandbox slot."""
-        if not self._dir.exists():
+        if not self._dir.exists() or self._dir.is_symlink():
             return
-        fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             active = self._load_active_unlocked()
@@ -545,103 +866,38 @@ class SandboxAdmissionLedger:
                 os.close(fd)
 
 
-def _build_bwrap_args(
-    bwrap_path: str,
-    argv: Sequence[str],
-    mounts: Sequence[tuple[Path, str]],
-) -> list[str]:
-    cmd: list[str] = [bwrap_path, "--ro-bind", "/usr", "/usr"]
-    for sys_path in ("/bin", "/lib", "/lib64", "/sbin"):
-        p = Path(sys_path)
-        if p.is_symlink():
-            cmd.extend(["--symlink", os.readlink(p), sys_path])
-        elif p.is_dir():
-            cmd.extend(["--ro-bind", sys_path, sys_path])
-
-    cmd.extend(["--bind", "/tmp", "/work", "--bind", "/tmp", "/tmp"])
-
-    if mounts:
-        cmd.extend(["--dir", "/inputs"])
-        for host_path, mount_name in mounts:
-            cmd.extend(["--ro-bind", str(host_path), f"/inputs/{mount_name}"])
-
-    cmd.extend(
-        [
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--unshare-user",
-            "--unshare-pid",
-            "--unshare-net",
-            "--unshare-ipc",
-            "--unshare-uts",
-            "--unshare-cgroup",
-            "--disable-userns",
-            "--die-with-parent",
-            "--new-session",
-            "--hostname",
-            "sandbox",
-            "--chdir",
-            "/work",
-            "--clearenv",
-            "--setenv",
-            "PATH",
-            "/usr/bin:/bin",
-            "--setenv",
-            "HOME",
-            "/work",
-            "--setenv",
-            "TMPDIR",
-            "/tmp",
-            "--setenv",
-            "LANG",
-            "C.UTF-8",
-            "--setenv",
-            "LC_ALL",
-            "C.UTF-8",
-            "--",
-            *argv,
-        ]
-    )
-    return cmd
+def inspect_unit_state(systemctl_path: str, unit_name: str) -> dict[str, str]:
+    """Read ActiveState, SubState, and TasksCurrent for a named transient unit."""
+    try:
+        res = subprocess.run(
+            [
+                systemctl_path,
+                "--user",
+                "show",
+                "--property=ActiveState,SubState,TasksCurrent",
+                unit_name,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return {
+            "ActiveState": "unknown",
+            "SubState": "unknown",
+            "TasksCurrent": "unknown",
+        }
+    out: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        k, sep, v = line.partition("=")
+        if sep:
+            out[k.strip()] = v.strip()
+    return out
 
 
-def _build_systemd_command(
-    backend: SandboxBackendStatus,
-    unit_name: str,
-    limits: SandboxLimits,
-    bwrap_cmd: list[str],
-) -> list[str]:
-    assert backend.systemd_run_path is not None
-    cpu_pct = max(10, round(limits.cpu_cores * 100))
-    runtime_max = max(1, math.ceil(limits.timeout_sec))
-    tmpfs_spec = f"/tmp:size={limits.scratch_mib}M,nr_inodes={limits.scratch_inodes}"
-    return [
-        backend.systemd_run_path,
-        "--user",
-        "--wait",
-        "--pipe",
-        "--collect",
-        "--quiet",
-        f"--unit={unit_name}",
-        f"--property=CPUQuota={cpu_pct}%",
-        f"--property=MemoryMax={limits.memory_mib}M",
-        "--property=MemorySwapMax=0",
-        f"--property=TasksMax={limits.pids}",
-        f"--property=RuntimeMaxSec={runtime_max}",
-        f"--property=TemporaryFileSystem={tmpfs_spec}",
-        "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
-        "--property=KillMode=control-group",
-        "--property=SendSIGKILL=yes",
-        "--property=TimeoutStopSec=3",
-        "--property=OOMPolicy=kill",
-        "--",
-        *bwrap_cmd,
-    ]
-
-
-def _force_stop_unit(systemctl_path: str, unit_name: str) -> None:
+def _force_stop_unit(systemctl_path: str, unit_name: str) -> bool:
+    """Terminate transient unit cgroup and confirm inactivity before releasing slot."""
     for action in (
         [systemctl_path, "--user", "kill", "--signal=SIGKILL", unit_name],
         [systemctl_path, "--user", "stop", unit_name],
@@ -655,6 +911,54 @@ def _force_stop_unit(systemctl_path: str, unit_name: str) -> None:
                 check=False,
             )
         except (subprocess.TimeoutExpired, OSError):
+            pass
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        info = inspect_unit_state(systemctl_path, unit_name)
+        active_state = info.get("ActiveState", "inactive")
+        tasks = info.get("TasksCurrent", "0")
+        if active_state in {"inactive", "failed"} and tasks in {
+            "0",
+            "[not set]",
+            "18446744073709551615",
+            "",
+        }:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _drain_stream_bounded(
+    stream: IO[bytes] | None,
+    cap_bytes: int,
+    out_chunks: list[bytes],
+    trunc_flag: list[bool],
+) -> None:
+    """Drain a pipe without unbounded host memory growth; discard past cap_bytes."""
+    if stream is None:
+        return
+    kept = 0
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            remaining = cap_bytes - kept
+            if remaining > 0:
+                take = chunk[:remaining]
+                out_chunks.append(take)
+                kept += len(take)
+                if len(take) < len(chunk):
+                    trunc_flag[0] = True
+            else:
+                trunc_flag[0] = True
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
             pass
 
 
@@ -738,11 +1042,15 @@ def _execute_systemd_bwrap(
     systemctl_path: str,
     unit_name: str,
     timeout_sec: float,
-) -> tuple[str, int | None, bool, str, str]:
+) -> tuple[str, int | None, bool, bool, str, str, bool, bool]:
+    """Run bounded-drain systemd+bwrap unit and confirm cgroup termination."""
     timed_out = False
-    stdout_bytes = b""
-    stderr_bytes = b""
     returncode: int | None = None
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    out_trunc = [False]
+    err_trunc = [False]
+
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -750,25 +1058,44 @@ def _execute_systemd_bwrap(
         stderr=subprocess.PIPE,
         close_fds=True,
     )
+    t_out = threading.Thread(
+        target=_drain_stream_bounded,
+        args=(proc.stdout, MAX_OUTPUT_CAPTURE_BYTES, out_chunks, out_trunc),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_drain_stream_bounded,
+        args=(proc.stderr, MAX_OUTPUT_CAPTURE_BYTES, err_chunks, err_trunc),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+
     try:
-        stdout_bytes, stderr_bytes = proc.communicate(timeout=timeout_sec)
-        returncode = proc.returncode
+        returncode = proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
         timed_out = True
         _force_stop_unit(systemctl_path, unit_name)
         proc.kill()
         try:
-            stdout_bytes, stderr_bytes = proc.communicate(timeout=3.0)
+            returncode = proc.wait(timeout=3.0)
         except subprocess.TimeoutExpired:
-            stdout_bytes, stderr_bytes = b"", b""
-        returncode = proc.returncode
+            returncode = None
     finally:
         _force_stop_unit(systemctl_path, unit_name)
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
 
-    stdout = stdout_bytes[:MAX_OUTPUT_CAPTURE_BYTES].decode("utf-8", errors="replace")
-    stderr = stderr_bytes[:MAX_OUTPUT_CAPTURE_BYTES].decode("utf-8", errors="replace")
+    stdout = b"".join(out_chunks).decode("utf-8", errors="replace")
+    stderr = b"".join(err_chunks).decode("utf-8", errors="replace")
 
-    if timed_out:
+    # Detect bwrap setup failure BEFORE payload exec (e.g. failed bind mount)
+    setup_failed = (not timed_out) and (returncode != 0) and stderr.startswith("bwrap:")
+    command_executed = not setup_failed
+
+    if setup_failed:
+        status = "refused"
+    elif timed_out:
         status = "timed_out"
     elif returncode == 0:
         status = "completed"
@@ -778,7 +1105,16 @@ def _execute_systemd_bwrap(
         status = "unknown"
     else:
         status = "failed"
-    return status, returncode, timed_out, stdout, stderr
+    return (
+        status,
+        returncode,
+        timed_out,
+        command_executed,
+        stdout,
+        stderr,
+        out_trunc[0],
+        err_trunc[0],
+    )
 
 
 def _preflight_validate(
@@ -795,7 +1131,7 @@ def _preflight_validate(
     mounts, mount_errors = validate_input_mounts(inputs)
     if mount_errors:
         return [], None, "Invalid input mounts: " + "; ".join(mount_errors)
-    backend = probe_sandbox_backend(backend_config)
+    backend = probe_sandbox_backend(backend_config, verify_live=True)
     if not backend.available:
         return [], None, "Sandbox backend unavailable: " + "; ".join(backend.reasons)
     return mounts, backend, None
@@ -848,12 +1184,10 @@ def run_sandbox(  # noqa: PLR0913
     if preflight_err is not None or backend is None:
         return _refuse(preflight_err or "Sandbox preflight failed")
 
-    ledger_root = (
-        admission_dir
-        if admission_dir is not None
-        else Path("/tmp") / f"ai-research-sandbox-admission-{os.getuid()}"
+    ledger = SandboxAdmissionLedger(
+        admission_dir if admission_dir is not None else default_admission_dir(),
+        ceilings=aggregate_ceilings,
     )
-    ledger = SandboxAdmissionLedger(ledger_root, ceilings=aggregate_ceilings)
     admitted, admission_reason = ledger.acquire(sandbox_id, eff_limits)
     if not admitted:
         return _refuse(admission_reason or "Aggregate admission denied")
@@ -865,7 +1199,16 @@ def run_sandbox(  # noqa: PLR0913
     full_cmd = _build_systemd_command(backend, unit_name, eff_limits, bwrap_cmd)
 
     try:
-        status, returncode, timed_out, stdout, stderr = _execute_systemd_bwrap(
+        (
+            status,
+            returncode,
+            timed_out,
+            command_executed,
+            stdout,
+            stderr,
+            out_trunc,
+            err_trunc,
+        ) = _execute_systemd_bwrap(
             full_cmd,
             systemctl_path=backend.systemctl_path,
             unit_name=unit_name,
@@ -874,23 +1217,33 @@ def run_sandbox(  # noqa: PLR0913
     finally:
         ledger.release(sandbox_id)
 
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    refusal_reason = (
+        f"Sandbox setup failed before payload execution: {stderr.strip()[:200]}"
+        if not command_executed
+        else None
+    )
     finished_utc = datetime.now(UTC).isoformat()
-    ok = status == "completed" and returncode == 0 and not timed_out
+    ok = (
+        command_executed and status == "completed" and returncode == 0 and not timed_out
+    )
     base = SandboxResult(
         sandbox_id=sandbox_id,
         run_mode=RunMode.SANDBOX.value,
         status=status,
         ok=ok,
-        command_executed=True,
+        command_executed=command_executed,
         returncode=returncode,
         timed_out=timed_out,
-        elapsed_ms=elapsed_ms,
+        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         command_redacted=redacted_cmd,
         limits=eff_limits.to_dict(),
         git_state=git_state,
+        unit_name=unit_name,
         stdout=stdout,
         stderr=stderr,
+        stdout_truncated=out_trunc,
+        stderr_truncated=err_trunc,
+        refusal_reason=refusal_reason,
     )
     if not record_enabled or record_dir is None:
         return base
@@ -898,8 +1251,10 @@ def run_sandbox(  # noqa: PLR0913
     written, rel_path, warn = _write_best_effort_record(
         record_dir, sandbox_id, base, started_utc, finished_utc
     )
+    total_ms = (time.perf_counter() - t0) * 1000.0
     return replace(
         base,
+        elapsed_ms=total_ms,
         record_written=written,
         results_path=rel_path,
         record_warning=warn,
@@ -920,7 +1275,7 @@ def _percentile(values: Sequence[float], q: float) -> float:
 
 @dataclass(frozen=True)
 class OverheadMeasurementReport:
-    """Same-conditions record on/off timing report with cold/warm separation."""
+    """Same-conditions end-to-end record on/off timing (includes record write cost)."""
 
     ok: bool
     refused: bool
@@ -929,6 +1284,7 @@ class OverheadMeasurementReport:
     cold_samples_per_mode: int
     predeclared_target_median_overhead_ms: float
     meets_target: bool
+    measurement_scope: str = "outer_wall_clock_including_full_record_write"
     cold_record_off_ms: list[float] = field(default_factory=list)
     cold_record_on_ms: list[float] = field(default_factory=list)
     warm_record_off_median_ms: float | None = None
@@ -943,6 +1299,7 @@ class OverheadMeasurementReport:
             "ok": self.ok,
             "refused": self.refused,
             "refusal_reason": self.refusal_reason,
+            "measurement_scope": self.measurement_scope,
             "warm_samples_per_mode": self.warm_samples_per_mode,
             "cold_samples_per_mode": self.cold_samples_per_mode,
             "predeclared_target_median_overhead_ms": (
@@ -988,15 +1345,15 @@ def measure_sandbox_overhead(  # noqa: PLR0913
     argv: Sequence[str],
     *,
     record_dir: Path,
-    admission_dir: Path,
+    admission_dir: Path | None = None,
     limits: SandboxLimits | None = None,
     cold_samples: int = 1,
     warm_samples: int = 5,
     target_median_overhead_ms: float = 50.0,
     backend_config: SandboxBackendConfig | None = None,
 ) -> OverheadMeasurementReport:
-    """Measure record on vs off under identical launch + isolation + payload."""
-    backend = probe_sandbox_backend(backend_config)
+    """Measure outer end-to-end record on vs off under identical launch + isolation."""
+    backend = probe_sandbox_backend(backend_config, verify_live=True)
     if not backend.available:
         return OverheadMeasurementReport(
             ok=False,
@@ -1018,8 +1375,9 @@ def measure_sandbox_overhead(  # noqa: PLR0913
         scratch_inodes=256,
     )
 
-    def _run_once(rec: bool) -> SandboxResult:
-        return run_sandbox(
+    def _run_timed(rec: bool) -> tuple[SandboxResult, float]:
+        start = time.perf_counter()
+        res = run_sandbox(
             argv,
             limits=eff_limits,
             record_enabled=rec,
@@ -1027,11 +1385,13 @@ def measure_sandbox_overhead(  # noqa: PLR0913
             admission_dir=admission_dir,
             backend_config=backend_config,
         )
+        outer_ms = (time.perf_counter() - start) * 1000.0
+        return res, outer_ms
 
     cold_off: list[float] = []
     cold_on: list[float] = []
     for _ in range(cold_samples):
-        r_off = _run_once(False)
+        r_off, ms_off = _run_timed(False)
         if not r_off.ok:
             return OverheadMeasurementReport(
                 ok=False,
@@ -1043,10 +1403,10 @@ def measure_sandbox_overhead(  # noqa: PLR0913
                 predeclared_target_median_overhead_ms=target_median_overhead_ms,
                 meets_target=False,
             )
-        cold_off.append(r_off.elapsed_ms)
+        cold_off.append(ms_off)
 
-        r_on = _run_once(True)
-        if not r_on.ok:
+        r_on, ms_on = _run_timed(True)
+        if not r_on.ok or not r_on.record_written:
             return OverheadMeasurementReport(
                 ok=False,
                 refused=(r_on.status == "refused"),
@@ -1056,15 +1416,15 @@ def measure_sandbox_overhead(  # noqa: PLR0913
                 predeclared_target_median_overhead_ms=target_median_overhead_ms,
                 meets_target=False,
             )
-        cold_on.append(r_on.elapsed_ms)
+        cold_on.append(ms_on)
 
     warm_off: list[float] = []
     warm_on: list[float] = []
     for idx in range(warm_samples):
         order = (False, True) if idx % 2 == 0 else (True, False)
         for rec in order:
-            res = _run_once(rec)
-            if not res.ok:
+            res, outer_ms = _run_timed(rec)
+            if not res.ok or (rec and not res.record_written):
                 return OverheadMeasurementReport(
                     ok=False,
                     refused=(res.status == "refused"),
@@ -1074,7 +1434,7 @@ def measure_sandbox_overhead(  # noqa: PLR0913
                     predeclared_target_median_overhead_ms=target_median_overhead_ms,
                     meets_target=False,
                 )
-            (warm_on if rec else warm_off).append(res.elapsed_ms)
+            (warm_on if rec else warm_off).append(outer_ms)
 
     off_med = _percentile(warm_off, 0.5)
     off_p95 = _percentile(warm_off, 0.95)

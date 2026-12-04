@@ -6,17 +6,20 @@ Key invariants:
   technology profiles.
 - Old records without ``run_mode`` read as ``unknown``; no automatic relabeling or
   evidence promotion ever occurs.
-- Confirmation requires pre-frozen protocol, pinned clean commit, fixed input hashes,
-  and distinct authorization; never bypasses frozen/denied experiment policy or infers
-  approval from ``run_mode``.
-- Promotion creates a fresh plan draft only, referencing an immutable source run ID
-  plus available fixed refs/hashes, leaving the source run directory byte-identical
-  and performing neither execution nor publishing.
+- Without a trusted external policy authority adapter, ``execute_confirmation_run`` is
+  strictly restricted to explicitly labeled synthetic fixture-only runs
+  (``execution_scope == "synthetic_fixture_only"``) and never bypasses frozen/denied
+  policies or infers authorization from ``run_mode``.
+- In-process ``verify_run`` is an integrity check only, not an independent review.
+- Promotion creates a fresh plan draft atomically and exclusively (``os.link``),
+  referencing immutable run IDs or lightweight Sandbox records by hash without
+  mutating the source, exporting raw/command data, executing code, or publishing.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -24,6 +27,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from ai_research_template.contracts import RunMode
 from ai_research_template.run_integrity import (
@@ -49,6 +53,7 @@ HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 EXPLORATION_OUTCOMES = frozenset({"success", "failure", "inconclusive"})
 POLICY_STATUSES = frozenset({"active", "frozen", "denied", "fixture_only"})
+PROMOTION_TARGET_MODES = frozenset({"exploration", "confirmation"})
 
 
 class ModeContractError(ValueError):
@@ -197,24 +202,28 @@ def record_exploration_run(  # noqa: PLR0913
 
 @dataclass(frozen=True)
 class ExperimentPolicy:
-    """Authoritative experiment policy evaluated before Confirmation execution."""
+    """Caller-supplied experiment policy snapshot (untrusted without authority adapter).
+
+    ``authoritative`` defaults to ``False``. Even if set, this offline framework has
+    no trusted external policy authority adapter and keeps execution fixture-only.
+    """
 
     policy_id: str
     status: str  # "active" | "frozen" | "denied" | "fixture_only"
     allowed_commit_shas: tuple[str, ...] = ()
     reason: str = ""
-    authoritative: bool = True
+    authoritative: bool = False
 
 
 @dataclass(frozen=True)
 class ConfirmationAuthorization:
-    """Distinct authorization record; never inferred from run_mode."""
+    """Distinct authorization record (``approved`` defaults to ``False``)."""
 
     authorized_by: str
     authorized_utc: str
     policy_id: str
     scope_note: str
-    approved: bool = True
+    approved: bool = False
 
 
 @dataclass(frozen=True)
@@ -241,42 +250,34 @@ def _enforce_confirmation_policy(
     allow_fixture_only: bool,
 ) -> None:
     if policy is None:
-        if not (allow_fixture_only and prefreeze.is_synthetic_fixture):
-            raise ConfirmationPolicyError(
-                "Authoritative experiment policy is missing; Confirmation execution "
-                "refused (fixture-only requires explicit allow_fixture_only and "
-                "is_synthetic_fixture=True)."
-            )
-    else:
-        if policy.status not in POLICY_STATUSES:
-            raise ConfirmationPolicyError(
-                f"Unknown experiment policy status: {policy.status!r}"
-            )
-        if policy.status in {"frozen", "denied"}:
-            raise ConfirmationPolicyError(
-                f"Experiment policy {policy.policy_id!r} is {policy.status!r}; "
-                f"Confirmation execution refused ({policy.reason or 'policy block'})."
-            )
-        if policy.status == "fixture_only" and not (
-            allow_fixture_only and prefreeze.is_synthetic_fixture
-        ):
-            raise ConfirmationPolicyError(
-                f"Experiment policy {policy.policy_id!r} allows fixture_only runs only."
-            )
-        if not policy.authoritative and not (
-            allow_fixture_only and prefreeze.is_synthetic_fixture
-        ):
-            raise ConfirmationPolicyError(
-                f"Experiment policy {policy.policy_id!r} is non-authoritative."
-            )
-        if (
-            policy.allowed_commit_shas
-            and prefreeze.executing_commit not in policy.allowed_commit_shas
-        ):
-            raise ConfirmationPolicyError(
-                f"Commit {prefreeze.executing_commit!r} is not permitted by policy "
-                f"{policy.policy_id!r}."
-            )
+        raise ConfirmationPolicyError(
+            "Authoritative experiment policy is missing; Confirmation execution "
+            "refused."
+        )
+    if policy.status not in POLICY_STATUSES:
+        raise ConfirmationPolicyError(
+            f"Unknown experiment policy status: {policy.status!r}"
+        )
+    if policy.status in {"frozen", "denied"}:
+        raise ConfirmationPolicyError(
+            f"Experiment policy {policy.policy_id!r} is {policy.status!r}; "
+            f"Confirmation execution refused ({policy.reason or 'policy block'})."
+        )
+    if not (allow_fixture_only and prefreeze.is_synthetic_fixture):
+        raise ConfirmationPolicyError(
+            "No trusted external policy authority adapter is configured; "
+            "caller-supplied policy objects cannot authorize real research runs. "
+            "Execution is restricted to explicitly labeled synthetic fixture-only "
+            "runs (allow_fixture_only=True and is_synthetic_fixture=True)."
+        )
+    if (
+        policy.allowed_commit_shas
+        and prefreeze.executing_commit not in policy.allowed_commit_shas
+    ):
+        raise ConfirmationPolicyError(
+            f"Commit {prefreeze.executing_commit!r} is not permitted by policy "
+            f"{policy.policy_id!r}."
+        )
 
     if prefreeze.authorization is None or prefreeze.authorization.approved is not True:
         raise ConfirmationPolicyError(
@@ -292,10 +293,10 @@ def _enforce_confirmation_policy(
             "Confirmation authorization requires authorized_by, authorized_utc, "
             "and policy_id."
         )
-    if policy is not None and prefreeze.authorization.policy_id != policy.policy_id:
+    if prefreeze.authorization.policy_id != policy.policy_id:
         raise ConfirmationPolicyError(
             f"Authorization policy_id ({prefreeze.authorization.policy_id!r}) "
-            f"does not match active policy ({policy.policy_id!r})."
+            f"does not match policy ({policy.policy_id!r})."
         )
 
 
@@ -379,11 +380,13 @@ def validate_confirmation_prefreeze(
 
 @dataclass(frozen=True)
 class ConfirmationRunOutcome:
-    """Verified outcome of a guarded Confirmation run."""
+    """Integrity-checked outcome of a fixture-only Confirmation run."""
 
     run_dir: Path
-    verification: RunVerificationReport
+    integrity_check: RunVerificationReport
     prefreeze_sha256: str
+    execution_scope: str = "synthetic_fixture_only"
+    verification_scope: str = "in_process_integrity_check_only_not_independent_review"
 
 
 def execute_confirmation_run(  # noqa: PLR0913
@@ -398,14 +401,14 @@ def execute_confirmation_run(  # noqa: PLR0913
     allow_fixture_only: bool = False,
     timestamp: str | None = None,
 ) -> ConfirmationRunOutcome:
-    """Validate pre-freeze & policy, run, complete, and independently verify."""
+    """Validate pre-freeze & policy, run synthetic fixture-only Confirmation, verify."""
     prov = run_provenance(
         repository=repository,
         source_sha=prefreeze.source_sha,
         options=ProvenanceOptions(
             seeds=list(prefreeze.seeds),
             inputs=[dict(ref) for ref in prefreeze.input_refs],
-            backend=backend or "confirmation-cpu",
+            backend=backend or "confirmation-cpu-fixture",
             layer="confirmation",
             run_mode=RunMode.CONFIRMATION.value,
         ),
@@ -421,9 +424,14 @@ def execute_confirmation_run(  # noqa: PLR0913
     if errors:
         raise ModeContractError("; ".join(errors))
 
+    assert policy is not None
+    assert prefreeze.authorization is not None
     prefreeze_doc = {
         "schema_version": 1,
         "run_mode": RunMode.CONFIRMATION.value,
+        "execution_scope": "synthetic_fixture_only",
+        "authority_status": "no_trusted_authority_adapter_fixture_only",
+        "verification_scope": "in_process_integrity_check_only_not_independent_review",
         "question": prefreeze.question,
         "population": prefreeze.population,
         "comparison": prefreeze.comparison,
@@ -433,29 +441,17 @@ def execute_confirmation_run(  # noqa: PLR0913
         "source_sha": prefreeze.source_sha,
         "seeds": list(prefreeze.seeds),
         "input_refs": list(prefreeze.input_refs),
-        "is_synthetic_fixture": prefreeze.is_synthetic_fixture,
-        "policy": (
-            {
-                "policy_id": policy.policy_id,
-                "status": policy.status,
-                "authoritative": policy.authoritative,
-            }
-            if policy is not None
-            else {"policy_id": None, "status": "missing_fixture_only_override"}
-        ),
+        "is_synthetic_fixture": True,
+        "policy": {
+            "policy_id": policy.policy_id,
+            "status": policy.status,
+            "authoritative": False,
+        },
         "authorization": {
-            "authorized_by": prefreeze.authorization.authorized_by
-            if prefreeze.authorization
-            else None,
-            "authorized_utc": prefreeze.authorization.authorized_utc
-            if prefreeze.authorization
-            else None,
-            "policy_id": prefreeze.authorization.policy_id
-            if prefreeze.authorization
-            else None,
-            "scope_note": prefreeze.authorization.scope_note
-            if prefreeze.authorization
-            else None,
+            "authorized_by": prefreeze.authorization.authorized_by,
+            "authorized_utc": prefreeze.authorization.authorized_utc,
+            "policy_id": prefreeze.authorization.policy_id,
+            "scope_note": prefreeze.authorization.scope_note,
             "approved": True,
         },
     }
@@ -469,6 +465,7 @@ def execute_confirmation_run(  # noqa: PLR0913
         save_params(
             {
                 "run_mode": RunMode.CONFIRMATION.value,
+                "execution_scope": "synthetic_fixture_only",
                 "prefreeze_sha256": prefreeze_sha,
                 "question": prefreeze.question,
                 "population": prefreeze.population,
@@ -487,32 +484,117 @@ def execute_confirmation_run(  # noqa: PLR0913
         raise
 
     prov["confirmation_prefreeze_sha256"] = prefreeze_sha
+    prov["execution_scope"] = "synthetic_fixture_only"
+    prov["authority_status"] = "no_trusted_authority_adapter_fixture_only"
     complete_run(run_dir, prov, output_root=output_root)
 
     report = verify_run(run_dir)
     if not report.ok or report.run_mode != RunMode.CONFIRMATION.value:
         raise RunVerificationError(
-            f"Independent verification failed for confirmation run {run_dir}: "
+            f"In-process integrity check failed for confirmation run {run_dir}: "
             f"ok={report.ok}, run_mode={report.run_mode!r}, errors={report.errors}"
         )
     return ConfirmationRunOutcome(
         run_dir=run_dir,
-        verification=report,
+        integrity_check=report,
         prefreeze_sha256=prefreeze_sha,
     )
 
 
 @dataclass(frozen=True)
 class PromotionPlanResult:
-    """Result of creating a fresh promotion plan without mutating the source run."""
+    """Result of creating a fresh promotion plan without mutating the source."""
 
     plan_json_path: Path
     plan_markdown_path: Path
     plan: dict[str, Any]
 
 
+def _atomic_exclusive_write(target: Path, content: str) -> None:
+    """Atomically and exclusively create ``target`` using temp + ``os.link``."""
+    if target.is_symlink():
+        raise ModeContractError(f"Refusing to write plan over symlink: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    pending = target.parent / f".{target.name}.{uuid4().hex}.tmp"
+    try:
+        with pending.open("w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(pending, target)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def _extract_sandbox_promotion_source(record_path: Path) -> dict[str, Any]:
+    """Read an immutable Sandbox lightweight record without exporting commands/raw."""
+    if record_path.is_symlink():
+        raise ModeContractError(f"Sandbox record must not be a symlink: {record_path}")
+    raw_bytes = record_path.read_bytes()
+    record_sha = sha256(raw_bytes).hexdigest()
+    try:
+        loaded = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ModeContractError(f"Invalid Sandbox record JSON: {exc}") from exc
+    if not isinstance(loaded, dict) or loaded.get("run_mode") != RunMode.SANDBOX.value:
+        raise ModeContractError(
+            f"Expected Sandbox record with run_mode='sandbox': {record_path}"
+        )
+    sandbox_id = loaded.get("sandbox_id")
+    if not isinstance(sandbox_id, str) or not sandbox_id.strip():
+        raise ModeContractError("Sandbox record missing sandbox_id")
+    git_state = loaded.get("git_state")
+    git_commit = (
+        git_state.get("git_commit")
+        if isinstance(git_state, dict)
+        and isinstance(git_state.get("git_commit"), str)
+        and HEX40_RE.match(git_state["git_commit"])
+        else None
+    )
+    git_dirty = git_state.get("git_dirty") if isinstance(git_state, dict) else None
+    return {
+        "source_kind": "sandbox_lightweight_record",
+        "run_id": sandbox_id,
+        "run_mode": RunMode.SANDBOX.value,
+        "record_sha256": record_sha,
+        "executing_commit": git_commit,
+        "git_dirty": git_dirty,
+        "source_sha": None,
+        "commands_exported": False,
+        "raw_output_exported": False,
+    }
+
+
+def _extract_run_dir_promotion_source(source_run_dir: Path) -> dict[str, Any]:
+    loaded = load_run(source_run_dir)
+    source_mode = loaded["run_mode"]
+    manifest = loaded["manifest"]
+    manifest_sha = _file_sha256(source_run_dir.resolve() / MANIFEST_FILENAME)
+    artifact_hashes = [
+        {
+            "path": item["path"],
+            "sha256": item["sha256"],
+            "size_bytes": item["size_bytes"],
+        }
+        for item in manifest.get("artifacts", [])
+        if isinstance(item, dict) and "path" in item and "sha256" in item
+    ]
+    return {
+        "source_kind": "verified_run_directory",
+        "run_id": manifest.get("run_id") or source_run_dir.resolve().name,
+        "run_mode": source_mode,
+        "schema_version": loaded["schema_version"],
+        "compatibility_mode": loaded["compatibility_mode"],
+        "manifest_sha256": manifest_sha,
+        "executing_commit": manifest.get("git_commit"),
+        "git_dirty": manifest.get("git_dirty"),
+        "source_sha": manifest.get("source_sha"),
+        "artifact_hashes": artifact_hashes,
+    }
+
+
 def promote_run_to_plan(  # noqa: PLR0913
-    source_run_dir: Path,
+    source_path: Path,
     destination_dir: Path,
     *,
     plan_id: str,
@@ -521,14 +603,16 @@ def promote_run_to_plan(  # noqa: PLR0913
     target_comparison: str,
     target_decision_rule: str,
     target_metrics: list[dict[str, str]],
+    target_mode: str | None = None,
 ) -> PromotionPlanResult:
-    """Create a fresh Confirmation plan draft referencing an immutable source run.
+    """Create a fresh plan draft referencing an immutable run dir or Sandbox record.
 
     Guarantees:
-    - Original ``source_run_dir`` is only read; never modified (byte-identical).
-    - No execution, no publishing, no automatic authorization, and no evidence
-      promotion are performed.
-    - Sandbox runs cannot be promoted directly as verified research evidence.
+    - Original ``source_path`` is read-only and remains byte-identical.
+    - Supports Sandbox lightweight record -> Exploration draft (with record SHA-256,
+      zero command/raw/metadata export, zero evidence promotion).
+    - Uses atomic exclusive creation (``os.link``) to prevent concurrent overwrite.
+    - Performs neither execution nor publishing.
     """
     if (
         not plan_id
@@ -539,63 +623,55 @@ def promote_run_to_plan(  # noqa: PLR0913
     ):
         raise ModeContractError(f"Invalid plan_id: {plan_id!r}")
 
-    source_canonical = source_run_dir.resolve()
+    source_canonical = source_path.resolve()
     dest_canonical = destination_dir.resolve()
     if dest_canonical == source_canonical or source_canonical in dest_canonical.parents:
         raise ModeContractError(
-            "Promotion destination must be outside the immutable source run directory"
+            "Promotion destination must be outside the immutable source path"
         )
 
-    loaded = load_run(source_run_dir)
-    source_mode = loaded["run_mode"]
-    if source_mode == RunMode.SANDBOX.value:
+    if source_path.is_file():
+        source_ref = _extract_sandbox_promotion_source(source_path)
+        effective_target = target_mode or RunMode.EXPLORATION.value
+        if effective_target != RunMode.EXPLORATION.value:
+            raise ModeContractError(
+                "Sandbox records may only be promoted to an 'exploration' plan draft "
+                "(no direct Sandbox -> Confirmation promotion)."
+            )
+    elif source_path.is_dir():
+        source_ref = _extract_run_dir_promotion_source(source_path)
+        effective_target = target_mode or RunMode.CONFIRMATION.value
+        if source_ref["run_mode"] == RunMode.SANDBOX.value and (
+            effective_target != RunMode.EXPLORATION.value
+        ):
+            raise ModeContractError(
+                "Sandbox runs may only be promoted to an 'exploration' plan draft."
+            )
+    else:
+        raise FileNotFoundError(f"Promotion source does not exist: {source_path}")
+
+    if effective_target not in PROMOTION_TARGET_MODES:
         raise ModeContractError(
-            "Sandbox runs cannot be promoted into a Confirmation plan."
+            f"Invalid target_mode {effective_target!r} "
+            f"(allowed: {sorted(PROMOTION_TARGET_MODES)})"
         )
-
-    manifest = loaded["manifest"]
-    manifest_path = source_canonical / MANIFEST_FILENAME
-    manifest_sha = _file_sha256(manifest_path)
-
-    artifact_hashes = [
-        {
-            "path": item["path"],
-            "sha256": item["sha256"],
-            "size_bytes": item["size_bytes"],
-        }
-        for item in manifest.get("artifacts", [])
-        if isinstance(item, dict) and "path" in item and "sha256" in item
-    ]
 
     plan_json_path = destination_dir / f"{plan_id}.plan.json"
     plan_md_path = destination_dir / f"{plan_id}.plan.md"
-    if plan_json_path.exists() or plan_md_path.exists():
-        raise FileExistsError(
-            f"Promotion plan files already exist in {destination_dir} for {plan_id!r}"
-        )
 
     plan_payload: dict[str, Any] = {
         "schema_version": 1,
         "plan_id": plan_id,
         "promotion_state": "plan_draft",
+        "target_run_mode": effective_target,
         "executed": False,
         "published": False,
         "evidence_promoted": False,
         "requires_distinct_authorization": True,
         "created_utc": datetime.now(UTC).isoformat(),
-        "source_run": {
-            "run_id": manifest.get("run_id") or source_canonical.name,
-            "run_mode": source_mode,
-            "schema_version": loaded["schema_version"],
-            "compatibility_mode": loaded["compatibility_mode"],
-            "manifest_sha256": manifest_sha,
-            "executing_commit": manifest.get("git_commit"),
-            "git_dirty": manifest.get("git_dirty"),
-            "source_sha": manifest.get("source_sha"),
-            "artifact_hashes": artifact_hashes,
-        },
-        "target_confirmation_protocol": {
-            "run_mode": RunMode.CONFIRMATION.value,
+        "source_run": source_ref,
+        "target_protocol": {
+            "run_mode": effective_target,
             "question": target_question,
             "population": target_population,
             "comparison": target_comparison,
@@ -604,43 +680,46 @@ def promote_run_to_plan(  # noqa: PLR0913
         },
     }
 
-    destination_dir.mkdir(parents=True, exist_ok=True)
-    plan_json_path.write_text(
-        json.dumps(plan_payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-
     metrics_lines = "\n".join(
         f"- `{m.get('name', '')}`（単位: {m.get('unit', '')}, "
         f"分母: {m.get('denominator', '')}）"
         for m in target_metrics
     )
+    digest_label = (
+        f"`record_sha256`: `{source_ref['record_sha256']}`"
+        if "record_sha256" in source_ref
+        else f"`manifest_sha256`: `{source_ref.get('manifest_sha256')}`"
+    )
     md_body = (
         f"# 昇格計画ドラフト: {plan_id}\n\n"
         f"## 要約\n"
-        f"元 run `{plan_payload['source_run']['run_id']}`"
-        f"（`run_mode={source_mode}`）を参照する新規の確認実験計画ドラフトである。"
-        f"本昇格では元 run の変更・コード実行・公開・証拠昇格を行わない。\n\n"
+        f"元記録 `{source_ref['run_id']}`（`run_mode={source_ref['run_mode']}`）を"
+        f"参照する `{effective_target}` 向け新規計画ドラフトである。"
+        f"元記録の変更・コマンド/生出力の転載・実行・公開・証拠昇格は行わない。\n\n"
         f"## 問い\n{target_question}\n\n"
-        f"## 結果\n未実行（`executed=false`, `published=false`）。"
-        f"別途の明示承認と事前凍結検証を経てから実行する。\n\n"
+        f"## 結果\n未実行（`executed=false`, `published=false`）。\n\n"
         f"## 意味\n"
         f"- 対象集合: {target_population}\n"
         f"- 比較対象: {target_comparison}\n"
         f"- 判定規則: {target_decision_rule}\n"
         f"- 指標:\n{metrics_lines}\n\n"
-        f"## 限界\n本計画はドラフトであり、元 run の証拠区分を自動昇格しない。\n\n"
-        f"## 再現方法\n独立承認および固定コード・固定入力の事前凍結後に "
-        f"`execute_confirmation_run` で実行する。\n\n"
+        f"## 限界\n本計画はドラフトであり、元記録の証拠区分を昇格しない。\n\n"
+        f"## 再現方法\n独立承認および必要な事前凍結検証の完了後に実行する。\n\n"
         f"## 出典\n"
-        f"- `source_run_id`: `{plan_payload['source_run']['run_id']}`\n"
-        f"- `source_run_mode`: `{source_mode}`\n"
-        f"- `source_manifest_sha256`: `{manifest_sha}`\n"
-        f"- `source_executing_commit`: "
-        f"`{plan_payload['source_run']['executing_commit']}`\n"
-        f"- `source_sha`: `{plan_payload['source_run']['source_sha']}`\n"
+        f"- `source_run_id`: `{source_ref['run_id']}`\n"
+        f"- `source_run_mode`: `{source_ref['run_mode']}`\n"
+        f"- {digest_label}\n"
+        f"- `source_executing_commit`: `{source_ref.get('executing_commit')}`\n"
+        f"- `source_sha`: `{source_ref.get('source_sha')}`\n"
     )
-    plan_md_path.write_text(md_body, encoding="utf-8")
+
+    json_text = json.dumps(plan_payload, indent=2, ensure_ascii=False) + "\n"
+    _atomic_exclusive_write(plan_json_path, json_text)
+    try:
+        _atomic_exclusive_write(plan_md_path, md_body)
+    except Exception:
+        plan_json_path.unlink(missing_ok=True)
+        raise
 
     return PromotionPlanResult(
         plan_json_path=plan_json_path,

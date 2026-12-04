@@ -30,6 +30,12 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="JSON list of {name, unit, denominator} metric definitions",
     )
+    parser.add_argument(
+        "--target-mode",
+        choices=("exploration", "confirmation"),
+        default=None,
+        help="Target run_mode (defaults to exploration for Sandbox, else confirmation)",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -45,6 +51,7 @@ def main(argv: list[str] | None = None) -> int:
             target_comparison=args.comparison,
             target_decision_rule=args.decision_rule,
             target_metrics=metrics,
+            target_mode=args.target_mode,
         )
     except (ModeContractError, RunVerificationError, FileExistsError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

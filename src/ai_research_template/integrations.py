@@ -49,7 +49,7 @@ FORBIDDEN_PATH_PREFIXES = (
 )
 FORBIDDEN_SUFFIXES = frozenset({".html", ".htm", ".log", ".env", ".key", ".pem"})
 VALID_RUN_MODES = frozenset({"sandbox", "exploration", "confirmation", "unknown"})
-ALLOWED_CORPUS_TIERS = frozenset({"confirmation", "exploration"})
+ALLOWED_CORPUS_TIERS = frozenset({"confirmation", "confirmation_strict", "exploration"})
 SECRET_PATTERNS = (
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
@@ -93,6 +93,33 @@ def _check_clean_path_only(path: str) -> None:
         )
 
 
+def _validate_independent_receipt(
+    candidate: dict[str, Any],
+    commit_sha: Any,
+    blob_sha: Any,
+    errors: list[str],
+) -> None:
+    receipt = candidate.get("verification_receipt")
+    if not isinstance(receipt, dict):
+        errors.append(
+            "Strict Confirmation requires a separate independent verification_receipt "
+            "(in-process verify_run is an integrity check only, not independent review)"
+        )
+        return
+    if receipt.get("status") != "verified":
+        errors.append("verification_receipt must have status='verified'")
+    if receipt.get("independent_process") is not True:
+        errors.append("verification_receipt must assert independent_process=true")
+    for req in ("verifier_id", "verified_utc"):
+        val = receipt.get(req)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"verification_receipt missing non-empty {req}")
+    if receipt.get("verified_commit_sha") != commit_sha:
+        errors.append("verification_receipt verified_commit_sha does not match commit")
+    if receipt.get("verified_blob_sha256") != blob_sha:
+        errors.append("verification_receipt verified_blob_sha256 does not match hash")
+
+
 def check_corpus_admission(
     candidate: dict[str, Any],
     *,
@@ -107,6 +134,9 @@ def check_corpus_admission(
     - Called BEFORE reading candidate bodies or inserting into exports/summaries/search.
     - Hard-excludes ``run_mode == 'sandbox'`` and sandbox markers/paths even if forged.
     - Never infers ``run_mode`` from ``layer``; missing ``run_mode`` is ``'unknown'``.
+    - ``confirmation_strict`` requires ``run_mode='confirmation'``, explicit approval,
+      pinned 40-char commit SHA, mandatory 64-char content hash, and an independent
+      verification receipt.
     - Keeps approved ``exploration`` strictly separated from ``confirmation``.
     """
     errors: list[str] = []
@@ -140,7 +170,14 @@ def check_corpus_admission(
             "summaries, search indices, and aggregates."
         )
 
-    if target_corpus == "confirmation":
+    if target_corpus == "confirmation_strict":
+        if resolved_mode != "confirmation":
+            errors.append(
+                "Strict Confirmation channel requires explicit "
+                f"run_mode='confirmation', got {resolved_mode!r} "
+                "(legacy unknown records must stay on compatibility routes)."
+            )
+    elif target_corpus == "confirmation":
         if resolved_mode == "exploration":
             errors.append(
                 "Exploration records must use the separate exploration channel "
@@ -151,12 +188,11 @@ def check_corpus_admission(
                 "Legacy unknown run_mode is not allowed when strict confirmation "
                 "mode is required."
             )
-    elif target_corpus == "exploration":
-        if resolved_mode != "exploration":
-            errors.append(
-                f"Exploration channel requires explicit run_mode='exploration', "
-                f"got {resolved_mode!r}"
-            )
+    elif target_corpus == "exploration" and resolved_mode != "exploration":
+        errors.append(
+            f"Exploration channel requires explicit run_mode='exploration', "
+            f"got {resolved_mode!r}"
+        )
 
     category = candidate.get("record_category", "research")
     if category != "research":
@@ -180,15 +216,20 @@ def check_corpus_admission(
             errors.append(str(exc))
 
     commit_sha = candidate.get("commit_sha") or candidate.get("source_sha")
-    if require_commit_sha:
-        if not isinstance(commit_sha, str) or not HEX40_RE.match(commit_sha):
-            errors.append(
-                f"Candidate requires pinned 40-char lowercase hex commit_sha: "
-                f"{commit_sha!r}"
-            )
+    if require_commit_sha and (
+        not isinstance(commit_sha, str) or not HEX40_RE.match(commit_sha)
+    ):
+        errors.append(
+            f"Candidate requires pinned 40-char lowercase hex commit_sha: "
+            f"{commit_sha!r}"
+        )
 
     blob_sha = candidate.get("expected_blob_sha256") or candidate.get("blob_sha256")
-    if require_blob_hash or target_corpus == "exploration":
+    must_have_hash = require_blob_hash or target_corpus in {
+        "exploration",
+        "confirmation_strict",
+    }
+    if must_have_hash:
         if not isinstance(blob_sha, str) or not HEX64_RE.match(blob_sha):
             errors.append(
                 f"Candidate requires verified 64-char blob_sha256 (got {blob_sha!r})"
@@ -197,6 +238,9 @@ def check_corpus_admission(
         not isinstance(blob_sha, str) or not HEX64_RE.match(blob_sha)
     ):
         errors.append(f"Malformed blob_sha256: {blob_sha!r}")
+
+    if target_corpus == "confirmation_strict":
+        _validate_independent_receipt(candidate, commit_sha, blob_sha, errors)
 
     return AdmissionDecision(
         admitted=not errors,
@@ -316,6 +360,15 @@ def _export_corpus_jsonl(
         body = blob.decode("utf-8")
         _check_clean_research_path_and_body(rel_path, body)
 
+        tier_label = (
+            "legacy_compat"
+            if decision.resolved_run_mode == "unknown"
+            else (
+                "confirmation"
+                if target_corpus == "confirmation_strict"
+                else target_corpus
+            )
+        )
         records.append(
             {
                 "doc_key": f"{repo}:{rel_path}",
@@ -326,7 +379,7 @@ def _export_corpus_jsonl(
                 "title": extract_h1_title(body, rel_path),
                 "kind": classify_document_kind(rel_path),
                 "run_mode": decision.resolved_run_mode,
-                "corpus_tier": target_corpus,
+                "corpus_tier": tier_label,
                 "body": body,
             }
         )
@@ -337,18 +390,36 @@ def _export_corpus_jsonl(
     return records
 
 
+def export_confirmation_mathkb_jsonl(
+    allowlist: list[dict[str, Any]],
+    output_path: Path,
+    *,
+    repo_roots: dict[str, Path],
+) -> list[dict[str, Any]]:
+    """Strict Confirmation exporter requiring approval, pinned SHA, content hash,
+    and a separate independent verification receipt (never admits unknown/exploration).
+    """
+    return _export_corpus_jsonl(
+        allowlist,
+        output_path,
+        repo_roots=repo_roots,
+        target_corpus="confirmation_strict",
+        allow_legacy_unknown=False,
+    )
+
+
 def export_mathkb_jsonl(
     allowlist: list[dict[str, Any]],
     output_path: Path,
     *,
     repo_roots: dict[str, Path],
 ) -> list[dict[str, Any]]:
-    """Export approved Confirmation/legacy research records at pinned SHAs to JSONL.
+    """Legacy-compatible MathKB exporter (preserves ``unknown`` as ``legacy_compat``).
 
     Runs the common admission check BEFORE reading blobs. Excludes Sandbox,
-    unapproved, malformed, and Exploration records (which must use
-    ``export_exploration_mathkb_jsonl``). Legacy entries without ``run_mode`` are
-    recorded as ``run_mode='unknown'`` without inferring from ``layer``.
+    unapproved, malformed, and Exploration records. Legacy entries without ``run_mode``
+    stay labeled ``run_mode='unknown'`` and ``corpus_tier='legacy_compat'`` without
+    reclassifying them as Confirmation or inferring from ``layer``.
     """
     return _export_corpus_jsonl(
         allowlist,
@@ -803,6 +874,63 @@ def _validate_hub_exploration_sources(
             errors.extend(decision.errors)
 
 
+def _scan_hub_payload_for_forbidden_modes(
+    value: Any,
+    *,
+    context: str,
+    mode: str,
+    errors: list[str],
+    allow_exploration: bool = False,
+) -> None:
+    """Recursively reject sandbox, malformed modes, and leaked exploration/paths."""
+    if isinstance(value, str):
+        if context == "entry" and value.strip():
+            _validate_hub_path(value, mode=mode, role="entry", errors=errors)
+        return
+    if isinstance(value, list):
+        for idx, item in enumerate(value):
+            _scan_hub_payload_for_forbidden_modes(
+                item,
+                context=f"{context}[{idx}]",
+                mode=mode,
+                errors=errors,
+                allow_exploration=allow_exploration,
+            )
+        return
+    if not isinstance(value, dict):
+        return
+
+    raw_mode = value.get("run_mode")
+    if raw_mode is not None and (
+        not isinstance(raw_mode, str) or raw_mode not in VALID_RUN_MODES
+    ):
+        errors.append(f"Malformed run_mode in Hub {context}: {raw_mode!r}")
+    elif raw_mode == "sandbox" or value.get("sandbox_id") is not None:
+        errors.append(f"Sandbox record rejected in Hub {context}")
+    elif raw_mode == "exploration" and not allow_exploration:
+        errors.append(
+            f"Exploration record rejected in confirmation Hub {context}; "
+            "must use separated exploration channel"
+        )
+
+    for path_key in ("path", "ref", "entry"):
+        pval = value.get(path_key)
+        if isinstance(pval, str) and pval.strip():
+            _validate_hub_path(
+                pval, mode=mode, role=f"{context}.{path_key}", errors=errors
+            )
+
+    for key, child in value.items():
+        if isinstance(child, (dict, list)):
+            _scan_hub_payload_for_forbidden_modes(
+                child,
+                context=f"{context}.{key}",
+                mode=mode,
+                errors=errors,
+                allow_exploration=allow_exploration,
+            )
+
+
 def validate_hub_manifest(
     manifest: dict[str, Any], *, mode: str = "research"
 ) -> HubManifestReport:
@@ -820,6 +948,18 @@ def validate_hub_manifest(
         errors.append("Hub manifest requires schema_version == 1")
     if manifest.get("derived_html_policy") != "derived_never_authoritative":
         errors.append("Hub manifest must declare derived_html_policy")
+
+    if manifest.get("entry") is not None:
+        _scan_hub_payload_for_forbidden_modes(
+            manifest.get("entry"), context="entry", mode=mode, errors=errors
+        )
+    if manifest.get("recent_changes") is not None:
+        _scan_hub_payload_for_forbidden_modes(
+            manifest.get("recent_changes"),
+            context="recent_changes",
+            mode=mode,
+            errors=errors,
+        )
 
     _validate_hub_sources(manifest.get("sources"), mode=mode, errors=errors)
     _validate_hub_aggregates(
@@ -842,7 +982,8 @@ def build_researcher_hub_view(  # noqa: PLR0913
 ) -> dict[str, Any]:
     """Build offline data contract demo with Confirmation/Exploration separation.
 
-    Rejects Sandbox records everywhere and never infers ``run_mode`` from ``layer``.
+    Applies recursive pre-admission mode checks to entry, recent_changes,
+    proof_states, and experiments before returning any view data.
     """
     validation = validate_hub_manifest(manifest, mode=mode)
     if not validation.ok:
@@ -850,24 +991,19 @@ def build_researcher_hub_view(  # noqa: PLR0913
             f"Invalid Hub manifest: {'; '.join(validation.errors)}"
         )
 
+    payload_errors: list[str] = []
+    _scan_hub_payload_for_forbidden_modes(
+        proof_states, context="proof_states", mode=mode, errors=payload_errors
+    )
+    _scan_hub_payload_for_forbidden_modes(
+        experiments, context="experiments", mode=mode, errors=payload_errors
+    )
+    if payload_errors:
+        raise IntegrationContractError("; ".join(payload_errors))
+
     validated_experiments: list[dict[str, Any]] = []
     for exp in experiments:
         raw_mode = exp.get("run_mode")
-        if raw_mode is not None and (
-            not isinstance(raw_mode, str) or raw_mode not in VALID_RUN_MODES
-        ):
-            raise IntegrationContractError(
-                f"Malformed run_mode in Hub experiment: {raw_mode!r}"
-            )
-        if raw_mode == "sandbox" or exp.get("sandbox_id") is not None:
-            raise IntegrationContractError(
-                "Sandbox records cannot enter Research Hub views."
-            )
-        if raw_mode == "exploration":
-            raise IntegrationContractError(
-                "Exploration records must be passed via exploration_experiments "
-                "to stay separated from confirmation experiments."
-            )
         normalized_exp = {
             **exp,
             "run_mode": raw_mode if raw_mode is not None else "unknown",
@@ -877,6 +1013,16 @@ def build_researcher_hub_view(  # noqa: PLR0913
 
     validated_exploration: list[dict[str, Any]] = []
     for exp in exploration_experiments or []:
+        nested_errs: list[str] = []
+        _scan_hub_payload_for_forbidden_modes(
+            exp,
+            context="exploration_experiments",
+            mode=mode,
+            errors=nested_errs,
+            allow_exploration=True,
+        )
+        if nested_errs:
+            raise IntegrationContractError("; ".join(nested_errs))
         decision = check_corpus_admission(
             {
                 **exp,

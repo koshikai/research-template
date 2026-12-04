@@ -17,6 +17,7 @@ from ai_research_template.integrations import (
     OfflineMockMcp,
     build_researcher_hub_view,
     check_corpus_admission,
+    export_confirmation_mathkb_jsonl,
     export_exploration_mathkb_jsonl,
     export_mathkb_jsonl,
     hash_body,
@@ -222,6 +223,70 @@ def test_exploration_record_captures_success_and_failure_and_promotion_is_immuta
     assert promo.plan["source_run"]["run_mode"] == "exploration"
     assert promo.plan["source_run"]["executing_commit"] == sha
 
+    # Promoting duplicate plan_id fails atomically via exclusive os.link
+    with pytest.raises(FileExistsError):
+        promote_run_to_plan(
+            ok_run,
+            plans_dir,
+            plan_id="confirm_plan_001",
+            target_question="q",
+            target_population="p",
+            target_comparison="c",
+            target_decision_rule="r",
+            target_metrics=[{"name": "m", "unit": "u", "denominator": "d"}],
+        )
+
+    # Promoting a lightweight Sandbox record -> Exploration draft preserves hash,
+    # leaves source byte-identical, and NEVER exports command/raw output
+    sbox_rec_path = tmp_path / "sbx-demo.sandbox.json"
+    sbox_payload = {
+        "schema_version": 1,
+        "sandbox_id": "sbx-20261204-demo",
+        "run_mode": "sandbox",
+        "status": "completed",
+        "command": {
+            "executable_basename": "python3",
+            "argc": 3,
+            "argv_redacted": ["python3", "<redacted>", "<redacted>"],
+        },
+        "git_state": {"status": "present", "git_commit": sha, "git_dirty": True},
+    }
+    sbox_rec_path.write_text(json.dumps(sbox_payload), encoding="utf-8")
+    sbox_before = sbox_rec_path.read_bytes()
+    sbox_sha = sha256(sbox_before).hexdigest()
+
+    sbox_promo = promote_run_to_plan(
+        sbox_rec_path,
+        plans_dir,
+        plan_id="explore_from_sandbox_001",
+        target_question="Explore synthetic behavior observed in sandbox",
+        target_population="synthetic small fixture",
+        target_comparison="variant vs baseline",
+        target_decision_rule="record exploratory metric only",
+        target_metrics=[{"name": "latency", "unit": "ms", "denominator": "1 run"}],
+    )
+    assert sbox_rec_path.read_bytes() == sbox_before
+    assert sbox_promo.plan["target_run_mode"] == "exploration"
+    assert sbox_promo.plan["evidence_promoted"] is False
+    assert sbox_promo.plan["source_run"]["record_sha256"] == sbox_sha
+    assert sbox_promo.plan["source_run"]["commands_exported"] is False
+    assert sbox_promo.plan["source_run"]["raw_output_exported"] is False
+    assert "python3" not in sbox_promo.plan_json_path.read_text(encoding="utf-8")
+
+    # Direct Sandbox -> Confirmation promotion is refused
+    with pytest.raises(ModeContractError):
+        promote_run_to_plan(
+            sbox_rec_path,
+            plans_dir,
+            plan_id="bad_sandbox_confirm",
+            target_question="q",
+            target_population="p",
+            target_comparison="c",
+            target_decision_rule="r",
+            target_metrics=[{"name": "m", "unit": "u", "denominator": "d"}],
+            target_mode="confirmation",
+        )
+
     # Promoting into source_run dir itself is refused
     with pytest.raises(ModeContractError):
         promote_run_to_plan(
@@ -272,7 +337,18 @@ def test_confirmation_prefreeze_enforces_policy_and_distinct_authorization(
         called["count"] += 1
         return {"sum_val": 10, "unit": "points", "denominator": "1 row"}
 
-    # 1. Missing authoritative policy without fixture_only -> refused before runner
+    # Defaults on ExperimentPolicy and ConfirmationAuthorization are untrusted/false
+    default_pol = ExperimentPolicy(policy_id="pol-default", status="active")
+    assert default_pol.authoritative is False
+    default_auth = ConfirmationAuthorization(
+        authorized_by="user",
+        authorized_utc="2026-12-04T13:00:00+00:00",
+        policy_id="pol-default",
+        scope_note="note",
+    )
+    assert default_auth.approved is False
+
+    # 1. Missing policy -> refused before runner
     with pytest.raises(ConfirmationPolicyError):
         execute_confirmation_run(
             "conf_test",
@@ -281,6 +357,19 @@ def test_confirmation_prefreeze_enforces_policy_and_distinct_authorization(
             policy=None,
             output_root=tmp_path / "out",
             repository=repo,
+        )
+    assert called["count"] == 0
+
+    # 1b. Non-fixture call refused even with active policy (no authority adapter)
+    with pytest.raises(ConfirmationPolicyError, match="fixture-only"):
+        execute_confirmation_run(
+            "conf_test",
+            prefreeze,
+            runner,
+            policy=ExperimentPolicy(policy_id="pol-confirm-01", status="active"),
+            output_root=tmp_path / "out",
+            repository=repo,
+            allow_fixture_only=False,
         )
     assert called["count"] == 0
 
@@ -314,34 +403,42 @@ def test_confirmation_prefreeze_enforces_policy_and_distinct_authorization(
         authorization=None,
         seeds=[42],
         source_sha=sha,
+        is_synthetic_fixture=True,
     )
     with pytest.raises(ConfirmationPolicyError):
         execute_confirmation_run(
             "conf_test",
             unauth,
             runner,
-            policy=ExperimentPolicy(policy_id="pol-confirm-01", status="active"),
+            policy=ExperimentPolicy(policy_id="pol-confirm-01", status="fixture_only"),
             output_root=tmp_path / "out",
             repository=repo,
+            allow_fixture_only=True,
         )
     assert called["count"] == 0
 
-    # 4. Active policy + distinct authorization + clean commit + fixed input -> succeeds
+    # 4. Fixture-only active policy + distinct auth + clean commit + fixed input -> ok
     outcome = execute_confirmation_run(
         "conf_test",
         prefreeze,
         runner,
         policy=ExperimentPolicy(
             policy_id="pol-confirm-01",
-            status="active",
+            status="fixture_only",
             allowed_commit_shas=(sha,),
         ),
         output_root=tmp_path / "out",
         repository=repo,
+        allow_fixture_only=True,
     )
     assert called["count"] == 1
-    assert outcome.verification.ok
-    assert outcome.verification.run_mode == "confirmation"
+    assert outcome.integrity_check.ok
+    assert outcome.integrity_check.run_mode == "confirmation"
+    assert outcome.execution_scope == "synthetic_fixture_only"
+    assert (
+        outcome.verification_scope
+        == "in_process_integrity_check_only_not_independent_review"
+    )
 
     # 5. Dirty worktree is refused for Confirmation
     (repo / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
@@ -350,9 +447,10 @@ def test_confirmation_prefreeze_enforces_policy_and_distinct_authorization(
             "conf_test",
             prefreeze,
             runner,
-            policy=ExperimentPolicy(policy_id="pol-confirm-01", status="active"),
+            policy=ExperimentPolicy(policy_id="pol-confirm-01", status="fixture_only"),
             output_root=tmp_path / "out",
             repository=repo,
+            allow_fixture_only=True,
         )
 
 
@@ -402,6 +500,83 @@ def test_sandbox_blocked_and_exploration_separated_in_mathkb_and_mcp(
         },
         target_corpus="confirmation",
     ).admitted
+
+    # Strict Confirmation requires explicit approval, pinned SHA, content hash,
+    # and a separate independent verification receipt (rejects legacy unknown)
+    strict_records = export_confirmation_mathkb_jsonl(
+        [
+            {
+                "repo": "r",
+                "commit_sha": sha,
+                "path": "docs/studies/confirm_01.md",
+                "record_category": "research",
+                "approved": True,
+                "run_mode": "confirmation",
+                "expected_blob_sha256": conf_sha,
+                "verification_receipt": {
+                    "status": "verified",
+                    "independent_process": True,
+                    "verifier_id": "independent-reviewer-01",
+                    "verified_utc": "2026-12-04T13:15:00+00:00",
+                    "verified_commit_sha": sha,
+                    "verified_blob_sha256": conf_sha,
+                },
+            }
+        ],
+        tmp_path / "confirm_strict.jsonl",
+        repo_roots=repos,
+    )
+    assert len(strict_records) == 1
+    assert strict_records[0]["corpus_tier"] == "confirmation"
+
+    # Strict Confirmation rejects missing receipt, missing digest, and legacy unknown
+    for bad_strict in (
+        {
+            "repo": "r",
+            "commit_sha": sha,
+            "path": "docs/studies/confirm_01.md",
+            "record_category": "research",
+            "approved": True,
+            "run_mode": "confirmation",
+            "expected_blob_sha256": conf_sha,
+        },
+        {
+            "repo": "r",
+            "commit_sha": sha,
+            "path": "docs/studies/confirm_01.md",
+            "record_category": "research",
+            "approved": True,
+            "verification_receipt": {
+                "status": "verified",
+                "independent_process": True,
+                "verifier_id": "v",
+                "verified_utc": "2026-12-04T13:15:00+00:00",
+                "verified_commit_sha": sha,
+                "verified_blob_sha256": conf_sha,
+            },
+        },
+    ):
+        with pytest.raises(IntegrationContractError):
+            export_confirmation_mathkb_jsonl(
+                [bad_strict], tmp_path / "fail_strict.jsonl", repo_roots=repos
+            )
+
+    # Legacy compat export preserves unknown as legacy_compat (never reclassifies)
+    legacy_records = export_mathkb_jsonl(
+        [
+            {
+                "repo": "r",
+                "commit_sha": sha,
+                "path": "docs/studies/confirm_01.md",
+                "record_category": "research",
+                "approved": True,
+            }
+        ],
+        tmp_path / "legacy_compat.jsonl",
+        repo_roots=repos,
+    )
+    assert legacy_records[0]["run_mode"] == "unknown"
+    assert legacy_records[0]["corpus_tier"] == "legacy_compat"
 
     # MathKB confirmation export accepts confirmation, rejects sandbox & exploration
     conf_records = export_mathkb_jsonl(
@@ -564,6 +739,28 @@ def test_hub_contract_and_static_view_exclude_sandbox_and_separate_exploration(
         ],
     }
     assert not validate_hub_manifest(bad_hub).ok
+
+    # Hub rejects synthetic tagged nested sandbox/exploration records in
+    # entry, recent_changes, and proof_states BEFORE returning view
+    bad_nested_recent = {
+        **hub_manifest,
+        "recent_changes": [
+            {"summary": "update", "nested": {"meta": {"run_mode": "sandbox"}}}
+        ],
+    }
+    assert not validate_hub_manifest(bad_nested_recent).ok
+
+    bad_entry_manifest = {**hub_manifest, "entry": "sandbox/leak.md"}
+    assert not validate_hub_manifest(bad_entry_manifest).ok
+
+    with pytest.raises(IntegrationContractError):
+        build_researcher_hub_view(
+            hub_manifest,
+            proof_states=[
+                {"id": "p1", "provenance": {"origin": {"run_mode": "sandbox"}}}
+            ],
+            experiments=[],
+        )
 
     with pytest.raises(IntegrationContractError):
         build_researcher_hub_view(

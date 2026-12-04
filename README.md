@@ -55,11 +55,39 @@ uv run --locked python scripts/scaffold_project.py /tmp/demo_combo demo_combo \
   --profile python-rust-ffi --profile lean4-lake
 ```
 
-### 4. オフライン連携（Hub マニフェスト検証 / MathKB 互換 JSONL 出力）
+### 4. オフライン連携（Hub マニフェスト検証 / MathKB 互換 JSONL / 静的 Web ビュー）
 
 ```bash
 uv run --locked python scripts/export_offline.py validate-hub \
   --manifest docs/examples/hub/manifest.json
+```
+
+### 5. カーネル隔離 Sandbox 実行・プローブ・オーバーヘッド計測
+
+```bash
+# バックエンドおよび実測隔離チェック（bwrap + systemd-run --user cgroup v2）
+uv run --locked python scripts/sandbox_run.py probe
+
+# 計画・レビュー・テスト不要で単一ローカル CLI を隔離実行
+uv run --locked python scripts/sandbox_run.py run --profile quick -- /usr/bin/echo '$HOME'
+
+# 記録 ON/OFF の同一条件エンドツーエンド計測（cold / warm 分離）
+uv run --locked python scripts/sandbox_run.py benchmark \
+  --record-dir /tmp/sandbox_bench_records --warm-samples 9 -- /usr/bin/true
+```
+
+### 6. 不変 run / Sandbox 記録からの昇格計画ドラフト生成
+
+```bash
+uv run --locked python scripts/promote_run.py \
+  --source-run <immutable-run-dir-or-sandbox-json> \
+  --dest-dir docs/plans \
+  --plan-id draft_001 \
+  --question "確認したい問い" \
+  --population "対象集合" \
+  --comparison "比較対象" \
+  --decision-rule "判定規則" \
+  --metrics-json '[{"name":"metric","unit":"ms","denominator":"10 runs"}]'
 ```
 
 ## 研究ラインと実験
@@ -87,7 +115,10 @@ uv run --locked python scripts/export_offline.py validate-hub \
 | Run Manifest | v1（読み取り互換）/ v2 | [run_integrity.py](src/ai_research_template/run_integrity.py) | 完了後不変性、成果物 SHA-256（非自己ハッシュ）、`missing`/`unknown` 分離、`source_sha` と `executing_commit` 分離 |
 | 文書・主張契約 | v1 | [contracts.py](src/ai_research_template/contracts.py) | 6 軸分離（`document_state`, `decision_state`, `run_state`, `evidence_class`, `layer`, `record_category`）、証拠昇格禁止、混合主張の一括 `exact` 禁止 |
 | プロファイル合成 | v1 | [profiles.py](src/ai_research_template/profiles.py) | 原子的ステージング、競合/上書き/脱出拒否、共通ルール SHA-256 埋め込み、実測 lock のみ生成 |
-| オフライン連携 | v1 | [integrations.py](src/ai_research_template/integrations.py) | 固定 40 桁 SHA allowlist の MathKB JSONL、運用カタログ分離、`proofGraph` 1 始まり行範囲検証、Hub 正本/派生 HTML 分離 |
+| オフライン連携 | v1 | [integrations.py](src/ai_research_template/integrations.py) | 共通受入判定（Sandbox 永久除外・Exploration 分離・厳格 Confirmation 独立検証レシート・旧 `unknown` 互換）、`proofGraph` 検証、Hub 再帰検査 |
+| 静的 Web ビュー | v1 | [static_view.py](src/ai_research_template/static_view.py) | オフライン読み取り専用・厳格 CSP・HTML エスケープ済み Confirmation / Exploration 分離ビュー |
+| 実行モード・昇格 | v1 | [modes.py](src/ai_research_template/modes.py) | `run_mode` 分離、Exploration 軽量記録、Confirmation 事前凍結（権威アダプタ不在時は synthetic fixture-only）、原子的排他 Promotion |
+| 隔離 Sandbox | v1 | [sandbox.py](src/ai_research_template/sandbox.py) | `systemd-run --user` cgroup v2 + `bwrap` 隔離、deny-by-default 秘匿記録、総量制御、fail-closed 拒否、エンドツーエンド計測 |
 | エージェント運用 | v1 | [agent_ops.py](src/ai_research_template/agent_ops.py) | タスク契約検証、失効/取消済み `owner.json` での自動再開停止 |
 
 ## ディレクトリ一覧
@@ -131,6 +162,7 @@ tests/                        # 既存 3 テスト + P0/P1 回帰・並行・参
 - 固定インターフェース仕様: [docs/specs/interfaces-v2.md](docs/specs/interfaces-v2.md)
 - ロードマップ: [docs/roadmap.md](docs/roadmap.md)
 - 受入条件と判定条件一覧: [docs/acceptance-checklist.md](docs/acceptance-checklist.md)
+- 実行モード・承認境界・隔離 Sandbox 仕様: [docs/specs/run-modes-and-sandbox.md](docs/specs/run-modes-and-sandbox.md)
 - エージェント運用仕様: [docs/specs/agent-operations.md](docs/specs/agent-operations.md)
 - 既存 5 リポジトリ移行計画: [docs/specs/migration-plan.md](docs/specs/migration-plan.md)
 - 共通研究ルール: [docs/common-rules.md](docs/common-rules.md)

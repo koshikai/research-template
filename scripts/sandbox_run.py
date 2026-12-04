@@ -49,7 +49,7 @@ def _build_limits(args: argparse.Namespace) -> SandboxLimits:
 
 
 def _cmd_probe() -> int:
-    status = probe_sandbox_backend()
+    status = probe_sandbox_backend(verify_live=True)
     print(json.dumps(status.to_dict(), indent=2, ensure_ascii=False))
     return 0 if status.available else 1
 
@@ -63,7 +63,6 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     report = measure_sandbox_overhead(
         argv,
         record_dir=args.record_dir,
-        admission_dir=args.admission_dir,
         cold_samples=args.cold_samples,
         warm_samples=args.warm_samples,
         target_median_overhead_ms=args.target_ms,
@@ -90,7 +89,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
         record_enabled=not args.no_record,
         record_dir=args.record_dir,
         repo_dir=args.repo_dir,
-        admission_dir=args.admission_dir,
     )
     if args.as_json:
         print(json.dumps(result.to_metadata_dict(), indent=2, ensure_ascii=False))
@@ -118,15 +116,14 @@ def main(argv: list[str] | None = None) -> int:
         description="Run arbitrary local CLI commands inside a kernel-isolated Sandbox."
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
-    sub.add_parser("probe", help="Probe kernel isolation and cgroup v2 backend")
+    sub.add_parser("probe", help="Probe and live-verify kernel isolation backend")
 
     bench = sub.add_parser(
-        "benchmark", help="Measure record on/off overhead under identical conditions"
+        "benchmark", help="Measure end-to-end record on/off overhead (same conditions)"
     )
     bench.add_argument("--record-dir", type=Path, required=True)
-    bench.add_argument("--admission-dir", type=Path, required=True)
     bench.add_argument("--cold-samples", type=int, default=1)
-    bench.add_argument("--warm-samples", type=int, default=5)
+    bench.add_argument("--warm-samples", type=int, default=9)
     bench.add_argument("--target-ms", type=float, default=50.0)
     bench.add_argument("command", nargs=argparse.REMAINDER)
 
@@ -147,11 +144,10 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         dest="inputs",
         default=[],
-        help="Explicit nonsecret read-only mount as name=/abs/path",
+        help="Explicit nonsecret regular file read-only mount as name=/abs/path",
     )
     run_p.add_argument("--record-dir", type=Path, default=None)
     run_p.add_argument("--repo-dir", type=Path, default=None)
-    run_p.add_argument("--admission-dir", type=Path, default=None)
     run_p.add_argument("--no-record", action="store_true")
     run_p.add_argument("--json", action="store_true", dest="as_json")
     run_p.add_argument("command", nargs=argparse.REMAINDER)

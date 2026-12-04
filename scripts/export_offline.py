@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ai_research_template.integrations import (
     IntegrationContractError,
+    export_confirmation_mathkb_jsonl,
     export_exploration_mathkb_jsonl,
     export_mathkb_jsonl,
     validate_hub_manifest,
@@ -25,11 +26,12 @@ def _run_mathkb_export(args: argparse.Namespace) -> int:
             return 1
         repo_roots[name] = Path(path_str)
     allowlist = json.loads(args.allowlist.read_text(encoding="utf-8"))
-    exporter = (
-        export_mathkb_jsonl
-        if args.command == "export-mathkb"
-        else export_exploration_mathkb_jsonl
-    )
+    if args.command == "export-mathkb":
+        exporter = export_mathkb_jsonl
+    elif args.command == "export-confirmation-mathkb":
+        exporter = export_confirmation_mathkb_jsonl
+    else:
+        exporter = export_exploration_mathkb_jsonl
     try:
         records = exporter(allowlist, args.out, repo_roots=repo_roots)
     except IntegrationContractError as exc:
@@ -78,7 +80,11 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     for cmd_name, help_text in (
-        ("export-mathkb", "Export allowlisted approved Confirmation/legacy Markdown"),
+        ("export-mathkb", "Legacy-compatible MathKB Markdown exporter"),
+        (
+            "export-confirmation-mathkb",
+            "Strict Confirmation exporter requiring independent verification receipt",
+        ),
         (
             "export-exploration-mathkb",
             "Export approved Exploration Markdown into a separate JSONL channel",
@@ -112,7 +118,11 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
-    if args.command in {"export-mathkb", "export-exploration-mathkb"}:
+    if args.command in {
+        "export-mathkb",
+        "export-confirmation-mathkb",
+        "export-exploration-mathkb",
+    }:
         return _run_mathkb_export(args)
     if args.command == "render-static-view":
         return _run_static_view(args)
