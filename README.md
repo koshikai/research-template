@@ -173,3 +173,7 @@ tests/                        # 既存 3 テスト + P0/P1 回帰・並行・参
 - 既存 5 リポジトリ移行計画: [docs/specs/migration-plan.md](docs/specs/migration-plan.md)
 - 共通研究ルール: [docs/common-rules.md](docs/common-rules.md)
 - 作業チェックポイント（ブランチ内マイルストーン）: `1e59eed`（基点） → `a754a86`（M1 設計先行） → `ab1ef6b`（M2 P0 実装） → `d638c7d`（M3 P1 実装＋v2 構造検証） → 本コミット（M4 P2・README・CI 仕上げ）
+
+## ライセンス
+
+MIT License。全文は [LICENSE](LICENSE) にあります。
