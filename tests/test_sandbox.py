@@ -32,15 +32,19 @@ from ai_research_template.sandbox import (
     SandboxInputMount,
     SandboxLimits,
     SandboxRefusalError,
+    StopEvidence,
     _classify_execution_outcome,
     _ExecutionOutcome,
+    _write_best_effort_record,
     default_record_dir,
     inspect_unit_state,
     is_unit_confirmed_inactive,
     measure_sandbox_overhead,
     probe_sandbox_backend,
+    reclaim_sandbox_slots,
     redact_command,
     run_sandbox,
+    validate_sandbox_limits,
 )
 
 BACKEND_STATUS = probe_sandbox_backend(verify_live=True)
@@ -157,7 +161,8 @@ def test_refusal_when_backend_or_limits_or_inputs_or_admission_fail(
         assert "Aggregate" in (res_full.refusal_reason or "")
         assert not sentinel.exists()
     finally:
-        ledger.release("held-slot-1")
+        ok_abort, abort_err = ledger.abort_pre_launch("held-slot-1")
+        assert ok_abort and abort_err is None
 
 
 def test_overhead_measurement_reports_refusal_when_backend_unavailable(
@@ -591,12 +596,18 @@ def test_admission_ledger_malformed_lock_stale_pid_and_unconfirmed_cleanup(  # n
         max_scratch_mib=64,
     )
 
-    # 1. Malformed JSON / non-object / malformed entry refuse fail-closed
+    # 0. Non-finite limits (NaN / inf) are rejected
+    assert validate_sandbox_limits(SandboxLimits(cpu_cores=float("nan")))
+    assert validate_sandbox_limits(SandboxLimits(timeout_sec=float("inf")))
+
+    # 1. Malformed JSON / non-object / malformed or non-finite entry refuse fail-closed
     for bad_idx, bad_payload in enumerate(
         (
             "{not valid json",
             "[]",
             json.dumps({"s1": {"supervisor_pid": "bad", "cpu_cores": 1}}),
+            '{"s1": {"supervisor_pid": 1, "cpu_cores": NaN, '
+            '"memory_mib": 16, "scratch_mib": 1}}',
         )
     ):
         adm = tmp_path / f"adm_bad_{bad_idx}"
@@ -607,6 +618,22 @@ def test_admission_ledger_malformed_lock_stale_pid_and_unconfirmed_cleanup(  # n
         assert not admitted
         assert err is not None and "fail-closed" in err
 
+    # 1b. Missing state file AFTER initialization refuses fail-closed (never empty!)
+    adm_lost = tmp_path / "adm_lost"
+    ledger_lost = SandboxAdmissionLedger(adm_lost, ceilings=ceilings)
+    ok_init, err_init = ledger_lost.acquire(
+        "s-init", _fast_limits(), unit_name="ai-research-s-init.service"
+    )
+    assert ok_init and err_init is None
+    (adm_lost / "active_runs.json").unlink()
+    ok_after_loss, err_after_loss = ledger_lost.acquire(
+        "s-next", _fast_limits(), unit_name="ai-research-s-next.service"
+    )
+    assert not ok_after_loss
+    assert (
+        err_after_loss is not None and "missing after initialization" in err_after_loss
+    )
+
     # 2. Symlink lock file refuses fail-closed without unhandled OSError
     adm_sym = tmp_path / "adm_sym"
     adm_sym.mkdir()
@@ -615,48 +642,26 @@ def test_admission_ledger_malformed_lock_stale_pid_and_unconfirmed_cleanup(  # n
     os.symlink(target_f, adm_sym / ".sandbox-admission.lock")
     ledger_sym = SandboxAdmissionLedger(adm_sym, ceilings=ceilings)
     admitted_sym, err_sym = ledger_sym.acquire(
-        "run-sym", _fast_limits(), unit_name="u-sym.service"
+        "run-sym", _fast_limits(), unit_name="ai-research-run-sym.service"
     )
     assert not admitted_sym
     assert err_sym is not None and "fail-closed" in err_sym
 
-    # 3. Stale PID is NOT pruned when unit is active/unknown/manager-unresponsive
-    adm_stale = tmp_path / "adm_stale"
-    adm_stale.mkdir()
-    stale_entry = {
-        "stale-1": {
-            "supervisor_pid": 99999999,
-            "unit_name": "ai-research-stale-1.service",
-            "cleanup_status": "active",
-            "cpu_cores": 1.0,
-            "memory_mib": 128,
-            "scratch_mib": 16,
-            "started_utc": "2026-12-04T00:00:00+00:00",
-        }
-    }
-    (adm_stale / "active_runs.json").write_text(
-        json.dumps(stale_entry), encoding="utf-8"
+    # 3. No auto-pruning in acquire(); explicit reclaim enforces boot/launch/stop proof
+    adm_reclaim = tmp_path / "adm_reclaim"
+    adm_reclaim.mkdir()
+    cur_boot = sbx_mod._current_boot_id() or "boot-current-00000000"
+    (adm_reclaim / ".ledger-initialized").write_text(
+        "initialized=1\n", encoding="utf-8"
     )
-    ledger_unknown = SandboxAdmissionLedger(
-        adm_stale,
-        ceilings=ceilings,
-        unit_inactive_checker=lambda _sc, _u: (False, "manager unreachable"),
-    )
-    admitted_u, err_u = ledger_unknown.acquire(
-        "run-new", _fast_limits(), unit_name="ai-research-run-new.service"
-    )
-    assert not admitted_u
-    assert err_u is not None and "Aggregate" in err_u
-
-    # Stale PID WITHOUT unit_name also fails closed (cannot verify named unit)
-    adm_nounit = tmp_path / "adm_nounit"
-    adm_nounit.mkdir()
-    (adm_nounit / "active_runs.json").write_text(
+    (adm_reclaim / "active_runs.json").write_text(
         json.dumps(
             {
-                "stale-no-unit": {
-                    "supervisor_pid": 99999999,
-                    "unit_name": None,
+                "same-boot-unlaunched": {
+                    "supervisor_pid": 99999998,
+                    "boot_id": cur_boot,
+                    "unit_name": "ai-research-same-boot-unlaunched.service",
+                    "launch_state": "reserved_pre_launch",
                     "cleanup_status": "active",
                     "cpu_cores": 1.0,
                     "memory_mib": 128,
@@ -666,36 +671,161 @@ def test_admission_ledger_malformed_lock_stale_pid_and_unconfirmed_cleanup(  # n
         ),
         encoding="utf-8",
     )
-    ledger_nu = SandboxAdmissionLedger(
-        adm_nounit,
+    # acquire() NEVER auto-prunes even if unit appears inactive
+    ledger_no_auto = SandboxAdmissionLedger(
+        adm_reclaim,
         ceilings=ceilings,
         unit_inactive_checker=lambda _sc, _u: (True, None),
     )
-    admitted_nu, _ = ledger_nu.acquire(
-        "run-nu", _fast_limits(), unit_name="ai-research-run-nu.service"
+    admitted_na, err_na = ledger_no_auto.acquire(
+        "run-blocked", _fast_limits(), unit_name="ai-research-run-blocked.service"
     )
-    assert not admitted_nu
+    assert not admitted_na
+    assert err_na is not None and "reclaim" in err_na
 
-    # Once named unit IS confirmed inactive, stale entry is pruned and new slot admitted
-    ledger_confirmed = SandboxAdmissionLedger(
-        adm_stale,
-        ceilings=ceilings,
-        unit_inactive_checker=lambda _sc, u: (
-            u == "ai-research-stale-1.service",
-            None,
+    # Explicit reclaim on same boot with unconfirmed launch_state HOLDS slot
+    rep_hold = reclaim_sandbox_slots(
+        admission_dir=adm_reclaim,
+        current_boot_id=cur_boot,
+        unit_inactive_checker=lambda _sc, _u: (True, None),
+    )
+    assert rep_hold.ok and rep_hold.reclaimed_count == 0 and rep_hold.kept_count == 1
+    assert rep_hold.entries[0].action == "kept_unconfirmed_launch_same_boot"
+
+    # Synthetic different boot_id (no host reboot!) allows dry-run then explicit reclaim
+    other_boot = "11111111-2222-3333-4444-555555555555"
+    rep_dry = reclaim_sandbox_slots(
+        admission_dir=adm_reclaim,
+        dry_run=True,
+        current_boot_id=other_boot,
+        unit_inactive_checker=lambda _sc, _u: (True, None),
+    )
+    assert rep_dry.ok and rep_dry.reclaimed_count == 0 and rep_dry.kept_count == 1
+    assert rep_dry.entries[0].action == "reclaimable_different_boot"
+
+    rep_boot = reclaim_sandbox_slots(
+        admission_dir=adm_reclaim,
+        dry_run=False,
+        current_boot_id=other_boot,
+        unit_inactive_checker=lambda _sc, _u: (True, None),
+    )
+    assert rep_boot.ok and rep_boot.reclaimed_count == 1 and rep_boot.kept_count == 0
+    assert rep_boot.entries[0].action == "reclaimed_different_boot"
+
+    # Same-boot launched slot: bare LoadState=not-found is NOT proof; LoadState=loaded
+    # + ActiveState=failed IS positive proof
+    (adm_reclaim / "active_runs.json").write_text(
+        json.dumps(
+            {
+                "same-boot-launched": {
+                    "supervisor_pid": 99999997,
+                    "boot_id": cur_boot,
+                    "unit_name": "ai-research-same-boot-launched.service",
+                    "launch_state": "launched",
+                    "cleanup_status": "unconfirmed_stop",
+                    "cpu_cores": 1.0,
+                    "memory_mib": 128,
+                    "scratch_mib": 16,
+                }
+            }
         ),
+        encoding="utf-8",
     )
-    admitted_ok, err_ok = ledger_confirmed.acquire(
-        "run-new", _fast_limits(), unit_name="ai-research-run-new.service"
+    monkeypatch.setattr(
+        sbx_mod,
+        "inspect_unit_state",
+        lambda *_a, **_kw: {
+            "LoadState": "not-found",
+            "ActiveState": "inactive",
+            "SubState": "dead",
+            "TasksCurrent": "[not set]",
+            "ControlGroup": "",
+        },
     )
-    assert admitted_ok and err_ok is None
-    persisted = json.loads((adm_stale / "active_runs.json").read_text(encoding="utf-8"))
-    assert "stale-1" not in persisted
-    assert persisted["run-new"]["unit_name"] == "ai-research-run-new.service"
-    released, rel_err = ledger_confirmed.release("run-new")
-    assert released and rel_err is None
+    rep_bare = reclaim_sandbox_slots(
+        admission_dir=adm_reclaim,
+        systemctl_path="/usr/bin/systemctl",
+        current_boot_id=cur_boot,
+    )
+    assert rep_bare.ok and rep_bare.reclaimed_count == 0 and rep_bare.kept_count == 1
+    assert rep_bare.entries[0].action == "kept_no_positive_stop_evidence_same_boot"
 
-    # 4. Fault-injected unconfirmed stop keeps reservation & separates cleanup status
+    monkeypatch.setattr(
+        sbx_mod,
+        "inspect_unit_state",
+        lambda *_a, **_kw: {
+            "LoadState": "loaded",
+            "ActiveState": "failed",
+            "SubState": "failed",
+            "TasksCurrent": "[not set]",
+            "ControlGroup": "",
+        },
+    )
+    monkeypatch.setattr(sbx_mod, "_reset_failed_unit_best_effort", lambda *_a: None)
+    rep_pos = reclaim_sandbox_slots(
+        admission_dir=adm_reclaim,
+        systemctl_path="/usr/bin/systemctl",
+        current_boot_id=cur_boot,
+    )
+    assert rep_pos.ok and rep_pos.reclaimed_count == 1 and rep_pos.kept_count == 0
+    assert rep_pos.entries[0].action == "reclaimed_verified_stop"
+
+    # Separated release_after_verified_stop rejects missing/bad evidence;
+    # abort_pre_launch rejects launched entries
+    adm_sep = tmp_path / "adm_sep"
+    ledger_sep = SandboxAdmissionLedger(adm_sep, ceilings=ceilings)
+    ok_s, _ = ledger_sep.acquire(
+        "s-sep", _fast_limits(), unit_name="ai-research-s-sep.service"
+    )
+    assert ok_s
+    ok_ml, _ = ledger_sep.mark_launched("s-sep")
+    assert ok_ml
+    ok_ab, _ = ledger_sep.abort_pre_launch("s-sep")
+    assert not ok_ab
+    ok_rel_bad, _ = ledger_sep.release_after_verified_stop("s-sep", evidence=None)
+    assert not ok_rel_bad
+    bad_ev = StopEvidence(
+        unit_name="ai-research-wrong.service",
+        verified_inactive=True,
+        load_state="loaded",
+        active_state="inactive",
+        sub_state="dead",
+        tasks_current="0",
+        cgroup_path=None,
+        cgroup_verified=True,
+        checked_utc="2026-12-04T00:00:00+00:00",
+        boot_id=cur_boot,
+    )
+    ok_rel_mis, _ = ledger_sep.release_after_verified_stop("s-sep", evidence=bad_ev)
+    assert not ok_rel_mis
+
+    # Record directory cap preserves existing files without deleting them
+    capped_dir = tmp_path / "capped_records"
+    sample_res = sbx_mod.SandboxResult(
+        sandbox_id="sbx-cap-1",
+        run_mode="sandbox",
+        status="completed",
+        ok=True,
+        command_executed=True,
+        returncode=0,
+        timed_out=False,
+        elapsed_ms=1.0,
+        command_redacted=redact_command(["/usr/bin/true"]),
+        limits=_fast_limits().to_dict(),
+        git_state={"status": "omitted", "git_commit": None, "git_dirty": None},
+        cleanup_status="confirmed_inactive",
+    )
+    w1, p1, _ = _write_best_effort_record(
+        capped_dir, "sbx-cap-1", sample_res, "t0", "t1", max_record_files=1
+    )
+    assert w1 and p1 is not None
+    w2, p2, warn2 = _write_best_effort_record(
+        capped_dir, "sbx-cap-2", sample_res, "t0", "t1", max_record_files=1
+    )
+    assert not w2 and p2 is None and warn2 is not None and "preserved" in warn2
+    assert (capped_dir / p1).is_file()
+
+    # 4. Fault-injected unconfirmed stop & supervisor exception keep reservation
     adm_unconf = tmp_path / "adm_unconf"
     fake_backend = sbx_mod.SandboxBackendStatus(
         available=True,
@@ -728,11 +858,6 @@ def test_admission_ledger_malformed_lock_stale_pid_and_unconfirmed_cleanup(  # n
             cleanup_error="simulated cgroup still populated",
         ),
     )
-    monkeypatch.setattr(
-        sbx_mod,
-        "is_unit_confirmed_inactive",
-        lambda *_a, **_kw: (False, "simulated still active"),
-    )
 
     res_unconf = run_sandbox(
         ["/usr/bin/true"],
@@ -761,31 +886,76 @@ def test_admission_ledger_malformed_lock_stale_pid_and_unconfirmed_cleanup(  # n
     assert not res_blocked.command_executed
     assert "Aggregate" in (res_blocked.refusal_reason or "")
 
+    # Supervisor abnormality (BaseException) keeps reservation as supervisor_error
+    adm_exc = tmp_path / "adm_exc"
+
+    def _boom(*_a: object, **_kw: object) -> _ExecutionOutcome:
+        raise RuntimeError("simulated supervisor crash")
+
+    monkeypatch.setattr(sbx_mod, "_execute_systemd_bwrap", _boom)
+    monkeypatch.setattr(sbx_mod, "_force_stop_unit", lambda *_a, **_kw: (True, None))
+    with pytest.raises(RuntimeError, match="simulated supervisor crash"):
+        run_sandbox(
+            ["/usr/bin/true"],
+            limits=_fast_limits(),
+            record_enabled=False,
+            admission_dir=adm_exc,
+            aggregate_ceilings=ceilings,
+        )
+    exc_state = json.loads((adm_exc / "active_runs.json").read_text(encoding="utf-8"))
+    assert len(exc_state) == 1
+    assert next(iter(exc_state.values()))["cleanup_status"] == "supervisor_error"
+
 
 def test_positive_start_marker_classification_edge_cases() -> None:
     nonce = "deadbeef1234"
 
-    # Cgroup mismatch before bwrap -> refused, command_executed=False
+    # Cgroup mismatch before bwrap -> refused with fixed reason (no raw stderr)
     st, ex, rsn = _classify_execution_outcome(
         marker_lines=[f"CGROUP_FAIL:{nonce}:memory_max=max_expected=134217728"],
         marker_err=None,
         start_nonce=nonce,
         returncode=97,
         timed_out=False,
-        stderr="",
+        stderr="SECRET_STDERR_SHOULD_NOT_LEAK",
     )
-    assert st == "refused" and ex is False and rsn is not None and "memory_max" in rsn
+    assert (
+        st == "refused"
+        and ex is False
+        and rsn == "sandbox_per_unit_cgroup_or_scratch_validation_failed"
+        and "SECRET_STDERR" not in rsn
+    )
 
-    # Systemd failed before wrapper ran (empty marker, rc=1) -> refused, not executed
+    # Mount containment mismatch inside bwrap -> refused, command_executed=False
+    st_m, ex_m, rsn_m = _classify_execution_outcome(
+        marker_lines=[f"CGROUP_OK:{nonce}", f"MOUNT_FAIL:{nonce}:unexpected_rw_mount"],
+        marker_err=None,
+        start_nonce=nonce,
+        returncode=98,
+        timed_out=False,
+        stderr="SECRET_STDERR_2",
+    )
+    assert (
+        st_m == "refused"
+        and ex_m is False
+        and rsn_m == "sandbox_per_run_mount_containment_validation_failed"
+    )
+
+    # Systemd failed before wrapper ran (empty marker, rc=1) -> fixed reason, no stderr
     st2, ex2, rsn2 = _classify_execution_outcome(
         marker_lines=[],
         marker_err=None,
         start_nonce=nonce,
         returncode=1,
         timed_out=False,
-        stderr="Failed to start transient service unit: Access denied",
+        stderr="SECRET_SYSTEMD_STDERR_XYZ",
     )
-    assert st2 == "refused" and ex2 is False and rsn2 is not None
+    assert (
+        st2 == "refused"
+        and ex2 is False
+        and rsn2 == "sandbox_systemd_launch_failed_before_preexec"
+        and "SECRET_SYSTEMD" not in rsn2
+    )
 
     # Empty marker with rc=0 -> uncertain -> unknown, command_executed=False
     st3, ex3, _ = _classify_execution_outcome(
@@ -973,3 +1143,62 @@ def test_minimal_dev_bounded_dev_shm_proc_and_no_extra_rw_namespace(
     out_off = json.loads(proc_off.stdout)
     assert out_off["ok"] is True
     assert out_off["results_path"] is None
+
+    # Per-run real isolation + /dev/shm write cap across distinct consecutive runs
+    r1 = run_sandbox(
+        [
+            "/usr/bin/python3",
+            "-c",
+            "import os; open('/dev/shm/run1_only.txt', 'wb').write(b'1'); "
+            "sv = os.statvfs('/dev/shm'); print(sv.f_blocks * sv.f_frsize, sv.f_files)",
+        ],
+        limits=_fast_limits(scratch_mib=4, scratch_inodes=64),
+        record_enabled=False,
+        admission_dir=tmp_path / "adm",
+    )
+    assert r1.ok and r1.stdout.strip() == f"{4 * 1024 * 1024} 64"
+
+    r2 = run_sandbox(
+        [
+            "/usr/bin/python3",
+            "-c",
+            "import os, pathlib; "
+            "assert not pathlib.Path('/dev/shm/run1_only.txt').exists(); "
+            "sv = os.statvfs('/dev/shm'); print(sv.f_blocks * sv.f_frsize, sv.f_files)",
+        ],
+        limits=_fast_limits(scratch_mib=8, scratch_inodes=128),
+        record_enabled=False,
+        admission_dir=tmp_path / "adm",
+    )
+    assert r2.ok and r2.stdout.strip() == f"{8 * 1024 * 1024} 128"
+
+    # /dev/shm enforces the exact same 1 MiB write cap as /work (ENOSPC)
+    r_shm_cap = run_sandbox(
+        [
+            "/usr/bin/python3",
+            "-c",
+            "open('/dev/shm/too_big.bin', 'wb').write(b'x' * (2 * 1024 * 1024))",
+        ],
+        limits=_fast_limits(scratch_mib=1, scratch_inodes=64),
+        record_enabled=False,
+        admission_dir=tmp_path / "adm",
+    )
+    assert not r_shm_cap.ok and "No space left on device" in r_shm_cap.stderr
+
+    # Explicit CLI reclaim subcommand dry-run works cleanly on isolated admission_dir
+    proc_reclaim = subprocess.run(
+        [
+            sys.executable,
+            str(cli_script),
+            "reclaim",
+            "--admission-dir",
+            str(tmp_path / "adm"),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_reclaim.returncode == 0, proc_reclaim.stderr
+    rec_json = json.loads(proc_reclaim.stdout)
+    assert rec_json["ok"] is True and rec_json["kept_count"] == 0

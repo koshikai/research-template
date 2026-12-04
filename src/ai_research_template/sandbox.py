@@ -72,7 +72,10 @@ MAX_SCRATCH_MIB = 1024
 MAX_SCRATCH_INODES = 32768
 MAX_OUTPUT_CAPTURE_BYTES = 65536
 MAX_RESULTS_PATH_CHARS = 240
-MAX_DEFAULT_RECORD_FILES = 256
+MAX_RECORD_BYTES = 16384
+MAX_RECORD_FILES_PER_DIR = 256
+MAX_LEDGER_ENTRIES = 64
+MAX_LEDGER_FILE_BYTES = 65536
 SCRATCH_HOST_MOUNTPOINT = "/dev/shm"
 MINIMAL_SAFE_DEVICES: tuple[str, ...] = ("/dev/null", "/dev/zero", "/dev/urandom")
 ALLOWED_RW_MOUNTPOINTS: frozenset[str] = frozenset(
@@ -156,11 +159,51 @@ _OUTER_PREEXEC_SCRIPT = (
     "exit 97 ;;\n"
     "esac\n"
     'printf \'CGROUP_OK:%s\\n\' "$nonce" > "$marker"\n'
+    'printf \'CGROUP_PATH:%s:%s\\n\' "$nonce" "$cg_path" >> "$marker"\n'
     'exec 3>>"$marker"\n'
     'exec "$@"\n'
 )
 
-_INNER_START_SCRIPT = 'printf "STARTED:%s\\n" "$1" >&3\nexec 3>&-\nshift\nexec "$@"\n'
+_INNER_START_SCRIPT = (
+    "set -eu\n"
+    'nonce="$1"; exp_scratch_k="$2"; exp_inodes="$3"\n'
+    "shift 3\n"
+    "root_ro=0\n"
+    "scratch_ok=0\n"
+    "while IFS=' ' read -r _id _pid _maj _root mp opts rest; do\n"
+    '  if [ "$mp" = "/" ]; then\n'
+    '    case ",$opts," in *,ro,*) root_ro=1 ;; esac\n'
+    "  fi\n"
+    '  case ",$opts," in\n'
+    "    *,rw,*)\n"
+    '      case "$mp" in\n'
+    "        /work|/tmp|/dev/shm)\n"
+    '          super_opts="${rest##* }"\n'
+    '          case "$rest" in *" - tmpfs "*) ;; *) '
+    "printf 'MOUNT_FAIL:%s:scratch_not_tmpfs\\n' \"$nonce\" >&3; exit 98 ;; esac\n"
+    '          case ",$super_opts," in *",size=${exp_scratch_k}k,"*) ;; *) '
+    "printf 'MOUNT_FAIL:%s:scratch_size\\n' \"$nonce\" >&3; exit 98 ;; esac\n"
+    '          case ",$super_opts," in *",nr_inodes=${exp_inodes},"*) ;; *) '
+    "printf 'MOUNT_FAIL:%s:scratch_inodes\\n' \"$nonce\" >&3; exit 98 ;; esac\n"
+    "          scratch_ok=$((scratch_ok + 1))\n"
+    "          ;;\n"
+    "        /proc|/dev/null|/dev/zero|/dev/urandom) ;;\n"
+    "        *)\n"
+    "          printf 'MOUNT_FAIL:%s:unexpected_rw_mount\\n' \"$nonce\" >&3\n"
+    "          exit 98\n"
+    "          ;;\n"
+    "      esac\n"
+    "      ;;\n"
+    "  esac\n"
+    "done < /proc/self/mountinfo\n"
+    'if [ "$root_ro" -ne 1 ] || [ "$scratch_ok" -ne 3 ]; then\n'
+    "  printf 'MOUNT_FAIL:%s:incomplete_mount_check\\n' \"$nonce\" >&3\n"
+    "  exit 98\n"
+    "fi\n"
+    "printf 'STARTED:%s\\n' \"$nonce\" >&3\n"
+    "exec 3>&-\n"
+    'exec "$@"\n'
+)
 
 DEFAULT_AGGREGATE_MAX_RUNS = 4
 DEFAULT_AGGREGATE_MAX_CPU_CORES = 6.0
@@ -357,14 +400,33 @@ class SandboxResult:
         }
 
 
+def _persistent_user_state_base() -> Path:
+    """Return persistent per-user state base (XDG_STATE_HOME or ~/.local/state)."""
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    if xdg and Path(xdg).is_absolute():
+        return Path(xdg) / "ai-research-template" / "sandbox"
+    return Path.home() / ".local" / "state" / "ai-research-template" / "sandbox"
+
+
 def default_admission_dir() -> Path:
-    """Return the single trusted per-user shared aggregate admission directory."""
-    return Path("/tmp") / f"ai-research-sandbox-admission-{os.getuid()}"
+    """Return the persistent trusted per-user shared aggregate admission directory."""
+    return _persistent_user_state_base() / "admission"
 
 
 def default_record_dir() -> Path:
-    """Return the default trusted per-user bounded minimal Sandbox record directory."""
-    return Path("/tmp") / f"ai-research-sandbox-records-{os.getuid()}"
+    """Return the persistent trusted per-user bounded minimal Sandbox record dir."""
+    return _persistent_user_state_base() / "records"
+
+
+def _current_boot_id() -> str | None:
+    """Read Linux kernel boot_id UUID; returns None if unavailable (fail-closed)."""
+    try:
+        raw = (
+            Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        )
+    except OSError:
+        return None
+    return raw if len(raw) >= 16 else None
 
 
 def redact_command(argv: Sequence[str]) -> dict[str, Any]:
@@ -425,28 +487,44 @@ def capture_git_state_bounded(
 def validate_sandbox_limits(limits: SandboxLimits) -> list[str]:
     """Validate per-run resource limits against conservative single-run ceilings."""
     errors: list[str] = []
-    if isinstance(limits.cpu_cores, bool) or not (
-        0.1 <= limits.cpu_cores <= MAX_CPU_CORES
+    if (
+        isinstance(limits.cpu_cores, bool)
+        or not isinstance(limits.cpu_cores, (int, float))
+        or not math.isfinite(limits.cpu_cores)
+        or not (0.1 <= limits.cpu_cores <= MAX_CPU_CORES)
     ):
-        errors.append(f"cpu_cores must be in [0.1, {MAX_CPU_CORES}]")
-    if isinstance(limits.memory_mib, bool) or not (
-        16 <= limits.memory_mib <= MAX_MEMORY_MIB
+        errors.append(f"cpu_cores must be finite in [0.1, {MAX_CPU_CORES}]")
+    if (
+        isinstance(limits.memory_mib, bool)
+        or not isinstance(limits.memory_mib, int)
+        or not (16 <= limits.memory_mib <= MAX_MEMORY_MIB)
     ):
-        errors.append(f"memory_mib must be in [16, {MAX_MEMORY_MIB}]")
-    if isinstance(limits.pids, bool) or not (4 <= limits.pids <= MAX_PIDS):
-        errors.append(f"pids must be in [4, {MAX_PIDS}]")
-    if isinstance(limits.timeout_sec, bool) or not (
-        0.5 <= limits.timeout_sec <= MAX_TIMEOUT_SEC
+        errors.append(f"memory_mib must be int in [16, {MAX_MEMORY_MIB}]")
+    if (
+        isinstance(limits.pids, bool)
+        or not isinstance(limits.pids, int)
+        or not (4 <= limits.pids <= MAX_PIDS)
     ):
-        errors.append(f"timeout_sec must be in [0.5, {MAX_TIMEOUT_SEC}]")
-    if isinstance(limits.scratch_mib, bool) or not (
-        1 <= limits.scratch_mib <= MAX_SCRATCH_MIB
+        errors.append(f"pids must be int in [4, {MAX_PIDS}]")
+    if (
+        isinstance(limits.timeout_sec, bool)
+        or not isinstance(limits.timeout_sec, (int, float))
+        or not math.isfinite(limits.timeout_sec)
+        or not (0.5 <= limits.timeout_sec <= MAX_TIMEOUT_SEC)
     ):
-        errors.append(f"scratch_mib must be in [1, {MAX_SCRATCH_MIB}]")
-    if isinstance(limits.scratch_inodes, bool) or not (
-        16 <= limits.scratch_inodes <= MAX_SCRATCH_INODES
+        errors.append(f"timeout_sec must be finite in [0.5, {MAX_TIMEOUT_SEC}]")
+    if (
+        isinstance(limits.scratch_mib, bool)
+        or not isinstance(limits.scratch_mib, int)
+        or not (1 <= limits.scratch_mib <= MAX_SCRATCH_MIB)
     ):
-        errors.append(f"scratch_inodes must be in [16, {MAX_SCRATCH_INODES}]")
+        errors.append(f"scratch_mib must be int in [1, {MAX_SCRATCH_MIB}]")
+    if (
+        isinstance(limits.scratch_inodes, bool)
+        or not isinstance(limits.scratch_inodes, int)
+        or not (16 <= limits.scratch_inodes <= MAX_SCRATCH_INODES)
+    ):
+        errors.append(f"scratch_inodes must be int in [16, {MAX_SCRATCH_INODES}]")
     return errors
 
 
@@ -543,6 +621,7 @@ def _build_bwrap_args(
     mounts: Sequence[tuple[Path, str]],
     *,
     start_nonce: str | None = None,
+    limits: SandboxLimits | None = None,
 ) -> list[str]:
     """Build minimal allowlisted OS runtime, RO /, minimal /dev, single scratch FS."""
     cmd: list[str] = [
@@ -618,13 +697,15 @@ def _build_bwrap_args(
             cmd.extend(["--ro-bind", str(host_path), f"/inputs/{mount_name}"])
 
     inner_argv: list[str]
-    if start_nonce is not None:
+    if start_nonce is not None and limits is not None:
         inner_argv = [
             "/usr/bin/sh",
             "-c",
             _INNER_START_SCRIPT,
             "_",
             start_nonce,
+            str(limits.scratch_mib * 1024),
+            str(limits.scratch_inodes),
             *argv,
         ]
     else:
@@ -714,7 +795,6 @@ def _build_systemd_command(  # noqa: PLR0913
         "--user",
         "--wait",
         "--pipe",
-        "--collect",
         "--quiet",
         "--expand-environment=no",
         f"--unit={unit_name}",
@@ -1094,8 +1174,77 @@ def _validate_trusted_admission_dir(ledger_dir: Path) -> str | None:  # noqa: PL
     return None
 
 
+@dataclass(frozen=True)
+class StopEvidence:
+    """Verified evidence that a named transient unit and its cgroup are inactive."""
+
+    unit_name: str
+    verified_inactive: bool
+    load_state: str
+    active_state: str
+    sub_state: str
+    tasks_current: str
+    cgroup_path: str | None
+    cgroup_verified: bool
+    checked_utc: str
+    boot_id: str
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class SlotReclaimEntry:
+    """Audit record for one admission slot evaluated by explicit reclaim."""
+
+    sandbox_id: str
+    unit_name: str | None
+    supervisor_pid: int
+    boot_id: str | None
+    launch_state: str
+    cleanup_status: str
+    action: str
+    reclaimed: bool
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sandbox_id": self.sandbox_id,
+            "unit_name": self.unit_name,
+            "supervisor_pid": self.supervisor_pid,
+            "boot_id": self.boot_id,
+            "launch_state": self.launch_state,
+            "cleanup_status": self.cleanup_status,
+            "action": self.action,
+            "reclaimed": self.reclaimed,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class SlotReclaimReport:
+    """Structured result of explicit user-invoked admission slot reclamation."""
+
+    ok: bool
+    dry_run: bool
+    admission_dir: str
+    reclaimed_count: int
+    kept_count: int
+    entries: list[SlotReclaimEntry] = field(default_factory=list)
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "dry_run": self.dry_run,
+            "admission_dir": self.admission_dir,
+            "reclaimed_count": self.reclaimed_count,
+            "kept_count": self.kept_count,
+            "entries": [e.to_dict() for e in self.entries],
+            "error": self.error,
+        }
+
+
 def _validate_ledger_entry(sid: Any, entry: Any) -> dict[str, Any]:
-    if not isinstance(sid, str) or not sid:
+    if not isinstance(sid, str) or not sid or len(sid) > 128:
         raise _AdmissionLedgerError(f"Malformed admission ledger key: {sid!r}")
     if not isinstance(entry, dict):
         raise _AdmissionLedgerError(
@@ -1108,7 +1257,12 @@ def _validate_ledger_entry(sid: Any, entry: Any) -> dict[str, Any]:
         )
     for num_key in ("cpu_cores", "memory_mib", "scratch_mib"):
         val = entry.get(num_key)
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+            or val < 0
+        ):
             raise _AdmissionLedgerError(
                 f"Malformed admission ledger {num_key} for {sid!r}: {val!r}"
             )
@@ -1117,11 +1271,64 @@ def _validate_ledger_entry(sid: Any, entry: Any) -> dict[str, Any]:
         raise _AdmissionLedgerError(
             f"Malformed admission ledger unit_name for {sid!r}: {unit_name!r}"
         )
+    boot_id = entry.get("boot_id")
+    if boot_id is not None and not isinstance(boot_id, str):
+        raise _AdmissionLedgerError(
+            f"Malformed admission ledger boot_id for {sid!r}: {boot_id!r}"
+        )
     return entry
 
 
+def _is_valid_sandbox_unit_name(unit_name: Any) -> bool:
+    return (
+        isinstance(unit_name, str)
+        and unit_name.startswith("ai-research-")
+        and unit_name.endswith(".service")
+        and len(unit_name) <= 160
+        and "/" not in unit_name
+        and ".." not in unit_name
+    )
+
+
+def _validate_stop_evidence(  # noqa: PLR0911
+    evidence: StopEvidence | None,
+    expected_unit: str | None,
+    current_boot: str | None,
+) -> str | None:
+    if not isinstance(evidence, StopEvidence):
+        return "Missing or malformed StopEvidence"
+    if not evidence.verified_inactive:
+        return evidence.reason or "StopEvidence indicates unit is not inactive"
+    if not expected_unit or evidence.unit_name != expected_unit:
+        return "StopEvidence unit_name mismatch or missing"
+    if evidence.active_state not in {"inactive", "failed"}:
+        return f"StopEvidence invalid active_state: {evidence.active_state!r}"
+    if evidence.sub_state not in {"dead", "failed"}:
+        return f"StopEvidence invalid sub_state: {evidence.sub_state!r}"
+    if evidence.tasks_current not in {"0", "[not set]", "18446744073709551615"}:
+        return f"StopEvidence non-zero tasks_current: {evidence.tasks_current!r}"
+    if not evidence.cgroup_verified:
+        return "StopEvidence cgroup absence/emptiness not verified"
+    if not evidence.checked_utc:
+        return "StopEvidence missing checked_utc"
+    if not current_boot or evidence.boot_id != current_boot:
+        return "StopEvidence boot_id missing or mismatched"
+    return None
+
+
 class SandboxAdmissionLedger:
-    """File-locked shared per-user aggregate concurrency & resource admission ledger."""
+    """File-locked persistent per-user aggregate concurrency & resource ledger.
+
+    Fail-closed invariants:
+    - Distinguishes fresh initialization from missing/deleted state file via an
+      explicit ``.ledger-initialized`` marker; a missing state file after
+      initialization is refused (never treated as empty).
+    - Never auto-prunes stale/crashed/rebooted/unconfirmed reservations inside
+      ``acquire()``. Reservations stay held until either their live supervisor
+      supplies verified ``StopEvidence`` (or ``abort_pre_launch`` before Popen),
+      or the user invokes explicit ``reclaim``.
+    - Caps ledger file bytes and entry count.
+    """
 
     def __init__(
         self,
@@ -1144,6 +1351,7 @@ class SandboxAdmissionLedger:
             else is_unit_confirmed_inactive
         )
         self._lock_path = self._dir / ".sandbox-admission.lock"
+        self._init_marker = self._dir / ".ledger-initialized"
         self._state_path = self._dir / "active_runs.json"
 
     def _open_lock_fd(self) -> int:
@@ -1154,16 +1362,62 @@ class SandboxAdmissionLedger:
         os.chmod(self._dir, 0o700)
         return os.open(self._lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
 
-    def _load_active_unlocked(self) -> tuple[dict[str, dict[str, Any]], bool]:
+    def _mark_initialized_unlocked(self) -> None:
+        if self._init_marker.is_symlink():
+            raise _AdmissionLedgerError(
+                f"Ledger init marker must not be a symlink: {self._init_marker}"
+            )
+        if not self._init_marker.exists():
+            fd = os.open(
+                self._init_marker,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                0o600,
+            )
+            try:
+                os.write(fd, b"initialized=1\n")
+            finally:
+                os.close(fd)
+
+    def _load_active_unlocked(
+        self, *, allow_fresh_init: bool = False
+    ) -> dict[str, dict[str, Any]]:
         if self._state_path.is_symlink():
             raise _AdmissionLedgerError(
                 f"Admission state file must not be a symlink: {self._state_path}"
             )
+        if self._init_marker.is_symlink():
+            raise _AdmissionLedgerError(
+                f"Admission init marker must not be a symlink: {self._init_marker}"
+            )
         if not self._state_path.exists():
-            return {}, False
+            already_init = (
+                self._init_marker.exists() or (self._dir / "markers").exists()
+            )
+            if already_init:
+                raise _AdmissionLedgerError(
+                    "Admission state file missing after initialization; "
+                    "refusing fail-closed (never treating lost state as empty)"
+                )
+            if not allow_fresh_init:
+                return {}
+            self._save_active_unlocked({})
+            self._mark_initialized_unlocked()
+            return {}
+
         try:
+            st = os.lstat(self._state_path)
+            if not stat.S_ISREG(st.st_mode):
+                raise _AdmissionLedgerError(
+                    f"Admission state is not a regular file: {self._state_path}"
+                )
+            if st.st_size > MAX_LEDGER_FILE_BYTES:
+                raise _AdmissionLedgerError(
+                    f"Admission state exceeds size limit ({st.st_size} bytes)"
+                )
             raw_text = self._state_path.read_text(encoding="utf-8")
             raw = json.loads(raw_text)
+        except _AdmissionLedgerError:
+            raise
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise _AdmissionLedgerError(
                 f"Malformed or unreadable admission state ({self._state_path}): {exc}"
@@ -1172,44 +1426,36 @@ class SandboxAdmissionLedger:
             raise _AdmissionLedgerError(
                 "Malformed admission state: expected JSON object"
             )
+        if len(raw) > MAX_LEDGER_ENTRIES:
+            raise _AdmissionLedgerError(
+                f"Admission state exceeds entry cap ({len(raw)} > {MAX_LEDGER_ENTRIES})"
+            )
 
-        kept: dict[str, dict[str, Any]] = {}
-        changed = False
+        validated: dict[str, dict[str, Any]] = {}
         for sid, raw_entry in raw.items():
-            entry = _validate_ledger_entry(sid, raw_entry)
-            pid = int(entry["supervisor_pid"])
-            cleanup_st = entry.get("cleanup_status", "active")
-            unit_name = entry.get("unit_name")
-
-            if cleanup_st == "active" and _pid_is_alive(pid):
-                kept[sid] = entry
-                continue
-
-            # Stale supervisor PID or prior unconfirmed stop:
-            # NEVER prune by PID alone; require verified named unit/cgroup inactivity.
-            if isinstance(unit_name, str) and unit_name:
-                inactive, _reason = self._unit_inactive_checker(
-                    self._systemctl_path, unit_name
-                )
-                if inactive:
-                    changed = True
-                    continue
-            # Fail closed: keep reservation when unit is active, unknown, manager
-            # unreachable, or unit identity is absent.
-            kept[sid] = entry
-        return kept, changed
+            validated[sid] = _validate_ledger_entry(sid, raw_entry)
+        self._mark_initialized_unlocked()
+        return validated
 
     def _save_active_unlocked(self, active: dict[str, dict[str, Any]]) -> None:
         if self._state_path.is_symlink():
             raise _AdmissionLedgerError(
                 f"Admission state file must not be a symlink: {self._state_path}"
             )
+        if len(active) > MAX_LEDGER_ENTRIES:
+            raise _AdmissionLedgerError(
+                f"Admission state exceeds entry cap ({len(active)})"
+            )
+        payload = (json.dumps(active, indent=2, ensure_ascii=False) + "\n").encode(
+            "utf-8"
+        )
+        if len(payload) > MAX_LEDGER_FILE_BYTES:
+            raise _AdmissionLedgerError(
+                f"Admission state exceeds size limit ({len(payload)} bytes)"
+            )
         tmp = self._state_path.with_name(f".active-{uuid4().hex}.tmp")
         fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         try:
-            payload = (json.dumps(active, indent=2, ensure_ascii=False) + "\n").encode(
-                "utf-8"
-            )
             os.write(fd, payload)
         finally:
             os.close(fd)
@@ -1223,25 +1469,26 @@ class SandboxAdmissionLedger:
         used_mem = sum(int(v.get("memory_mib", 0)) for v in active.values())
         used_scratch = sum(int(v.get("scratch_mib", 0)) for v in active.values())
         c = self._ceilings
+        hint = " (inspect/reclaim stale slots with scripts/sandbox_run.py reclaim)"
         if used_runs + 1 > c.max_concurrent_runs:
             return (
                 f"Aggregate concurrent sandbox limit exceeded "
-                f"({used_runs}/{c.max_concurrent_runs})"
+                f"({used_runs}/{c.max_concurrent_runs}){hint}"
             )
         if used_cpu + limits.cpu_cores > c.max_cpu_cores + 1e-9:
             return (
                 f"Aggregate CPU ceiling exceeded "
-                f"({used_cpu + limits.cpu_cores:.1f} > {c.max_cpu_cores:.1f})"
+                f"({used_cpu + limits.cpu_cores:.1f} > {c.max_cpu_cores:.1f}){hint}"
             )
         if used_mem + limits.memory_mib > c.max_memory_mib:
             return (
                 f"Aggregate RAM ceiling exceeded "
-                f"({used_mem + limits.memory_mib} > {c.max_memory_mib} MiB)"
+                f"({used_mem + limits.memory_mib} > {c.max_memory_mib} MiB){hint}"
             )
         if used_scratch + limits.scratch_mib > c.max_scratch_mib:
             return (
                 f"Aggregate scratch ceiling exceeded "
-                f"({used_scratch + limits.scratch_mib} > {c.max_scratch_mib} MiB)"
+                f"({used_scratch + limits.scratch_mib} > {c.max_scratch_mib} MiB){hint}"
             )
         return None
 
@@ -1252,7 +1499,10 @@ class SandboxAdmissionLedger:
         *,
         unit_name: str | None = None,
     ) -> tuple[bool, str | None]:
-        """Atomically admit a Sandbox run and record unit identity before launch."""
+        """Atomically admit a Sandbox run; never auto-prunes retained reservations."""
+        boot_id = _current_boot_id()
+        if boot_id is None:
+            return False, "Admission ledger error (fail-closed): boot_id unavailable"
         try:
             fd = self._open_lock_fd()
         except (OSError, _AdmissionLedgerError) as exc:
@@ -1260,16 +1510,16 @@ class SandboxAdmissionLedger:
 
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            active, changed = self._load_active_unlocked()
+            active = self._load_active_unlocked(allow_fresh_init=True)
             ceiling_err = self._check_ceilings(active, limits)
             if ceiling_err is not None:
-                if changed:
-                    self._save_active_unlocked(active)
                 return False, ceiling_err
 
             active[sandbox_id] = {
                 "supervisor_pid": os.getpid(),
+                "boot_id": boot_id,
                 "unit_name": unit_name,
+                "launch_state": "reserved_pre_launch",
                 "cleanup_status": "active",
                 "cpu_cores": limits.cpu_cores,
                 "memory_mib": limits.memory_mib,
@@ -1290,8 +1540,85 @@ class SandboxAdmissionLedger:
             except OSError:
                 pass
 
-    def release(self, sandbox_id: str) -> tuple[bool, str | None]:
-        """Release an admitted Sandbox slot ONLY after confirmed cleanup."""
+    def mark_launched(self, sandbox_id: str) -> tuple[bool, str | None]:
+        """Transition a reservation from reserved_pre_launch to launched."""
+        try:
+            fd = self._open_lock_fd()
+        except (OSError, _AdmissionLedgerError) as exc:
+            return False, f"Admission ledger mark_launched failed: {exc}"
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            active = self._load_active_unlocked()
+            entry = active.get(sandbox_id)
+            if entry is None:
+                return False, f"Reservation missing for {sandbox_id}"
+            entry["launch_state"] = "launched"
+            self._save_active_unlocked(active)
+            return True, None
+        except (OSError, _AdmissionLedgerError) as exc:
+            return False, f"Admission ledger mark_launched failed: {exc}"
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def abort_pre_launch(  # noqa: PLR0911
+        self, sandbox_id: str
+    ) -> tuple[bool, str | None]:
+        """Release a reservation ONLY if aborted strictly before Popen launch."""
+        boot_id = _current_boot_id()
+        if boot_id is None:
+            return False, "Pre-launch abort refused: boot_id unavailable"
+        try:
+            fd = self._open_lock_fd()
+        except (OSError, _AdmissionLedgerError) as exc:
+            return False, f"Admission ledger abort_pre_launch failed: {exc}"
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            active = self._load_active_unlocked()
+            entry = active.get(sandbox_id)
+            if entry is None:
+                return True, None
+            if entry.get("launch_state") != "reserved_pre_launch":
+                return (
+                    False,
+                    "Refusing abort_pre_launch: entry is not in reserved_pre_launch",
+                )
+            if (
+                entry.get("supervisor_pid") != os.getpid()
+                or entry.get("boot_id") != boot_id
+            ):
+                return (
+                    False,
+                    "Refusing abort_pre_launch: supervisor_pid or boot_id mismatch",
+                )
+            active.pop(sandbox_id, None)
+            self._save_active_unlocked(active)
+            return True, None
+        except (OSError, _AdmissionLedgerError) as exc:
+            return False, f"Admission ledger abort_pre_launch failed: {exc}"
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def release_after_verified_stop(
+        self, sandbox_id: str, *, evidence: StopEvidence | None
+    ) -> tuple[bool, str | None]:
+        """Release a launched slot ONLY with complete, verified StopEvidence."""
+        current_boot = _current_boot_id()
         try:
             fd = self._open_lock_fd()
         except (OSError, _AdmissionLedgerError) as exc:
@@ -1299,12 +1626,17 @@ class SandboxAdmissionLedger:
 
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            active, changed = self._load_active_unlocked()
-            if sandbox_id in active:
-                active.pop(sandbox_id, None)
-                self._save_active_unlocked(active)
-            elif changed:
-                self._save_active_unlocked(active)
+            active = self._load_active_unlocked()
+            entry = active.get(sandbox_id)
+            if entry is None:
+                return False, f"Cannot release missing reservation: {sandbox_id}"
+            ev_err = _validate_stop_evidence(
+                evidence, entry.get("unit_name"), current_boot
+            )
+            if ev_err is not None:
+                return False, f"Refusing release without valid stop evidence: {ev_err}"
+            active.pop(sandbox_id, None)
+            self._save_active_unlocked(active)
             return True, None
         except (OSError, _AdmissionLedgerError) as exc:
             return False, f"Admission ledger release failed: {exc}"
@@ -1319,9 +1651,14 @@ class SandboxAdmissionLedger:
                 pass
 
     def mark_unconfirmed(
-        self, sandbox_id: str, *, error: str | None = None
+        self,
+        sandbox_id: str,
+        *,
+        error: str | None = None,
+        cleanup_status: str = "unconfirmed_stop",
+        cgroup_path: str | None = None,
     ) -> tuple[bool, str | None]:
-        """Retain budget reservation and mark slot as unconfirmed_stop."""
+        """Retain budget reservation and record unconfirmed/error cleanup state."""
         try:
             fd = self._open_lock_fd()
         except (OSError, _AdmissionLedgerError) as exc:
@@ -1329,10 +1666,12 @@ class SandboxAdmissionLedger:
 
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            active, _changed = self._load_active_unlocked()
+            active = self._load_active_unlocked()
             if sandbox_id in active:
-                active[sandbox_id]["cleanup_status"] = "unconfirmed_stop"
+                active[sandbox_id]["cleanup_status"] = cleanup_status
                 active[sandbox_id]["cleanup_error"] = error
+                if cgroup_path:
+                    active[sandbox_id]["cgroup_path"] = cgroup_path
                 self._save_active_unlocked(active)
             return True, None
         except (OSError, _AdmissionLedgerError) as exc:
@@ -1346,6 +1685,325 @@ class SandboxAdmissionLedger:
                 os.close(fd)
             except OSError:
                 pass
+
+    def reclaim(  # noqa: PLR0915
+        self,
+        *,
+        sandbox_id: str | None = None,
+        dry_run: bool = False,
+        stop_first: bool = False,
+        current_boot_id: str | None = None,
+    ) -> SlotReclaimReport:
+        """Explicitly reclaim retained slots ONLY after verified termination proof."""
+        eff_boot = (
+            current_boot_id if current_boot_id is not None else _current_boot_id()
+        )
+        if eff_boot is None:
+            return SlotReclaimReport(
+                ok=False,
+                dry_run=dry_run,
+                admission_dir=str(self._dir),
+                reclaimed_count=0,
+                kept_count=0,
+                error="Cannot read current kernel boot_id; refusing reclaim",
+            )
+        try:
+            fd = self._open_lock_fd()
+        except (OSError, _AdmissionLedgerError) as exc:
+            return SlotReclaimReport(
+                ok=False,
+                dry_run=dry_run,
+                admission_dir=str(self._dir),
+                reclaimed_count=0,
+                kept_count=0,
+                error=f"Admission ledger error (fail-closed): {exc}",
+            )
+
+        entries: list[SlotReclaimEntry] = []
+        reclaimed_ids: list[str] = []
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            active = self._load_active_unlocked()
+            if sandbox_id is not None and sandbox_id not in active:
+                return SlotReclaimReport(
+                    ok=False,
+                    dry_run=dry_run,
+                    admission_dir=str(self._dir),
+                    reclaimed_count=0,
+                    kept_count=len(active),
+                    error=f"Sandbox reservation not found: {sandbox_id}",
+                )
+
+            target_items = (
+                [(sandbox_id, active[sandbox_id])]
+                if sandbox_id is not None
+                else list(active.items())
+            )
+
+            def _make_entry(  # noqa: PLR0913
+                *,
+                slot_id: str,
+                slot_unit: Any,
+                slot_pid: int,
+                slot_boot: Any,
+                slot_launch: str,
+                slot_cleanup: str,
+                action: str,
+                reclaimed: bool,
+                reason: str,
+            ) -> SlotReclaimEntry:
+                return SlotReclaimEntry(
+                    sandbox_id=slot_id,
+                    unit_name=slot_unit if isinstance(slot_unit, str) else None,
+                    supervisor_pid=slot_pid,
+                    boot_id=slot_boot if isinstance(slot_boot, str) else None,
+                    launch_state=slot_launch,
+                    cleanup_status=slot_cleanup,
+                    action=action,
+                    reclaimed=reclaimed,
+                    reason=reason,
+                )
+
+            for sid, entry in target_items:
+                pid = int(entry["supervisor_pid"])
+                entry_boot = entry.get("boot_id")
+                unit_name = entry.get("unit_name")
+                launch_state = str(entry.get("launch_state", "unknown"))
+                cleanup_st = str(entry.get("cleanup_status", "active"))
+                saved_cg = entry.get("cgroup_path")
+                same_boot = entry_boot is None or entry_boot == eff_boot
+
+                if same_boot and cleanup_st == "active" and _pid_is_alive(pid):
+                    entries.append(
+                        _make_entry(
+                            slot_id=sid,
+                            slot_unit=unit_name,
+                            slot_pid=pid,
+                            slot_boot=entry_boot,
+                            slot_launch=launch_state,
+                            slot_cleanup=cleanup_st,
+                            action="kept_live_supervisor",
+                            reclaimed=False,
+                            reason="Supervisor PID is alive on current boot",
+                        )
+                    )
+                    continue
+
+                if not _is_valid_sandbox_unit_name(unit_name):
+                    entries.append(
+                        _make_entry(
+                            slot_id=sid,
+                            slot_unit=unit_name,
+                            slot_pid=pid,
+                            slot_boot=entry_boot,
+                            slot_launch=launch_state,
+                            slot_cleanup=cleanup_st,
+                            action="kept_missing_or_invalid_unit",
+                            reclaimed=False,
+                            reason="Missing or invalid unit_name; fail-closed",
+                        )
+                    )
+                    continue
+                assert isinstance(unit_name, str)
+
+                if not same_boot and isinstance(entry_boot, str) and entry_boot:
+                    # Different kernel boot_id: prior-boot cgroups cannot survive,
+                    # still verify systemd manager responds & unit is inactive.
+                    inactive, reason = self._unit_inactive_checker(
+                        self._systemctl_path, unit_name
+                    )
+                    if not inactive:
+                        entries.append(
+                            _make_entry(
+                                slot_id=sid,
+                                slot_unit=unit_name,
+                                slot_pid=pid,
+                                slot_boot=entry_boot,
+                                slot_launch=launch_state,
+                                slot_cleanup=cleanup_st,
+                                action="kept_manager_or_unit_unconfirmed",
+                                reclaimed=False,
+                                reason=reason
+                                or "Unit inactivity unconfirmed after boot change",
+                            )
+                        )
+                        continue
+                    if dry_run:
+                        entries.append(
+                            _make_entry(
+                                slot_id=sid,
+                                slot_unit=unit_name,
+                                slot_pid=pid,
+                                slot_boot=entry_boot,
+                                slot_launch=launch_state,
+                                slot_cleanup=cleanup_st,
+                                action="reclaimable_different_boot",
+                                reclaimed=False,
+                                reason="Confirmed different boot_id and inactive unit"
+                                " (dry-run)",
+                            )
+                        )
+                    else:
+                        reclaimed_ids.append(sid)
+                        entries.append(
+                            _make_entry(
+                                slot_id=sid,
+                                slot_unit=unit_name,
+                                slot_pid=pid,
+                                slot_boot=entry_boot,
+                                slot_launch=launch_state,
+                                slot_cleanup=cleanup_st,
+                                action="reclaimed_different_boot",
+                                reclaimed=True,
+                                reason="Confirmed different boot_id and inactive unit",
+                            )
+                        )
+                    continue
+
+                # Same boot: never rely on bare unit absence (LoadState=not-found)
+                # when launch progress is unconfirmed or supervisor died/errored.
+                if launch_state != "launched":
+                    entries.append(
+                        _make_entry(
+                            slot_id=sid,
+                            slot_unit=unit_name,
+                            slot_pid=pid,
+                            slot_boot=entry_boot,
+                            slot_launch=launch_state,
+                            slot_cleanup=cleanup_st,
+                            action="kept_unconfirmed_launch_same_boot",
+                            reclaimed=False,
+                            reason="Launch progress unconfirmed on current boot; "
+                            "unit absence alone is not proof of termination",
+                        )
+                    )
+                    continue
+
+                if stop_first and not dry_run and self._systemctl_path:
+                    _force_stop_unit(
+                        self._systemctl_path,
+                        unit_name,
+                        expected_cgroup=saved_cg if isinstance(saved_cg, str) else None,
+                    )
+
+                # Same-boot launched slot requires positive stop evidence
+                # (LoadState=loaded & inactive/failed + verified cgroup), not bare
+                # not-found absence alone.
+                ev = verify_unit_stop_evidence(
+                    self._systemctl_path,
+                    unit_name,
+                    expected_cgroup=saved_cg if isinstance(saved_cg, str) else None,
+                    require_loaded_unit=True,
+                )
+                if not ev.verified_inactive:
+                    entries.append(
+                        _make_entry(
+                            slot_id=sid,
+                            slot_unit=unit_name,
+                            slot_pid=pid,
+                            slot_boot=entry_boot,
+                            slot_launch=launch_state,
+                            slot_cleanup=cleanup_st,
+                            action="kept_no_positive_stop_evidence_same_boot",
+                            reclaimed=False,
+                            reason=ev.reason
+                            or "Positive unit stop evidence not confirmed",
+                        )
+                    )
+                    continue
+
+                if dry_run:
+                    entries.append(
+                        _make_entry(
+                            slot_id=sid,
+                            slot_unit=unit_name,
+                            slot_pid=pid,
+                            slot_boot=entry_boot,
+                            slot_launch=launch_state,
+                            slot_cleanup=cleanup_st,
+                            action="reclaimable_verified_stop",
+                            reclaimed=False,
+                            reason="Positive unit stop and cgroup emptiness confirmed"
+                            " (dry-run)",
+                        )
+                    )
+                else:
+                    reclaimed_ids.append(sid)
+                    entries.append(
+                        _make_entry(
+                            slot_id=sid,
+                            slot_unit=unit_name,
+                            slot_pid=pid,
+                            slot_boot=entry_boot,
+                            slot_launch=launch_state,
+                            slot_cleanup=cleanup_st,
+                            action="reclaimed_verified_stop",
+                            reclaimed=True,
+                            reason="Positive unit stop and cgroup emptiness confirmed",
+                        )
+                    )
+                    if self._systemctl_path:
+                        _reset_failed_unit_best_effort(self._systemctl_path, unit_name)
+
+            if reclaimed_ids and not dry_run:
+                for sid in reclaimed_ids:
+                    active.pop(sid, None)
+                self._save_active_unlocked(active)
+
+            return SlotReclaimReport(
+                ok=True,
+                dry_run=dry_run,
+                admission_dir=str(self._dir),
+                reclaimed_count=len(reclaimed_ids),
+                kept_count=len(active),
+                entries=entries,
+                error=None,
+            )
+        except (OSError, _AdmissionLedgerError) as exc:
+            return SlotReclaimReport(
+                ok=False,
+                dry_run=dry_run,
+                admission_dir=str(self._dir),
+                reclaimed_count=0,
+                kept_count=0,
+                entries=entries,
+                error=f"Admission ledger reclaim failed (fail-closed): {exc}",
+            )
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def reclaim_sandbox_slots(  # noqa: PLR0913
+    *,
+    admission_dir: Path | None = None,
+    sandbox_id: str | None = None,
+    dry_run: bool = False,
+    stop_first: bool = False,
+    systemctl_path: str | None = None,
+    current_boot_id: str | None = None,
+    unit_inactive_checker: (
+        Callable[[str | None, str | None], tuple[bool, str | None]] | None
+    ) = None,
+) -> SlotReclaimReport:
+    """Explicit user-facing reclamation of retained Sandbox admission slots."""
+    ledger = SandboxAdmissionLedger(
+        admission_dir if admission_dir is not None else default_admission_dir(),
+        systemctl_path=systemctl_path,
+        unit_inactive_checker=unit_inactive_checker,
+    )
+    return ledger.reclaim(
+        sandbox_id=sandbox_id,
+        dry_run=dry_run,
+        stop_first=stop_first,
+        current_boot_id=current_boot_id,
+    )
 
 
 def inspect_unit_state(
@@ -1408,68 +2066,187 @@ def inspect_unit_state(
     return out
 
 
-def is_unit_confirmed_inactive(  # noqa: PLR0911
+def _reset_failed_unit_best_effort(systemctl_path: str, unit_name: str) -> None:
+    """Clear failed transient unit state in systemd --user after confirmed cleanup."""
+    try:
+        subprocess.run(
+            [systemctl_path, "--user", "reset-failed", unit_name],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def verify_unit_stop_evidence(  # noqa: PLR0911
     systemctl_path: str | None,
     unit_name: str | None,
     *,
+    expected_cgroup: str | None = None,
+    require_loaded_unit: bool = False,
     cgroup_root: Path = Path("/sys/fs/cgroup"),
-) -> tuple[bool, str | None]:
-    """Fail-closed check confirming a named unit and its cgroup are inactive/absent."""
-    if not systemctl_path or not unit_name:
-        return (
-            False,
-            "Missing systemctl_path or unit_name for unit inactivity verification",
+) -> StopEvidence:
+    """Collect fail-closed StopEvidence for a named transient unit and its cgroup."""
+    checked_utc = datetime.now(UTC).isoformat()
+    boot_id = _current_boot_id() or ""
+
+    def _fail(  # noqa: PLR0913
+        reason: str,
+        *,
+        load_state: str = "unknown",
+        active_state: str = "unknown",
+        sub_state: str = "unknown",
+        tasks_current: str = "unknown",
+        cgroup_path: str | None = expected_cgroup,
+    ) -> StopEvidence:
+        return StopEvidence(
+            unit_name=unit_name or "",
+            verified_inactive=False,
+            load_state=load_state,
+            active_state=active_state,
+            sub_state=sub_state,
+            tasks_current=tasks_current,
+            cgroup_path=cgroup_path,
+            cgroup_verified=False,
+            checked_utc=checked_utc,
+            boot_id=boot_id,
+            reason=reason,
         )
+
+    if not systemctl_path or not unit_name:
+        return _fail("Missing systemctl_path or unit_name for stop verification")
+    if not boot_id:
+        return _fail("Cannot determine current boot_id for stop verification")
+
     info = inspect_unit_state(systemctl_path, unit_name)
     if "_error" in info:
-        return False, f"systemd unit inspection failed: {info['_error']}"
+        return _fail(f"systemd unit inspection failed: {info['_error']}")
 
+    load_state = info.get("LoadState", "")
     active_state = info.get("ActiveState", "")
     sub_state = info.get("SubState", "")
     tasks = info.get("TasksCurrent", "")
-    cgroup_rel = info.get("ControlGroup", "")
+    reported_cg = info.get("ControlGroup", "")
+    eff_cg = reported_cg or expected_cgroup or ""
 
+    if require_loaded_unit and load_state != "loaded":
+        return _fail(
+            f"Unit {unit_name} LoadState={load_state!r} (bare absence is not "
+            "positive stop proof on current boot)",
+            load_state=load_state,
+            active_state=active_state,
+            sub_state=sub_state,
+            tasks_current=tasks,
+            cgroup_path=eff_cg or None,
+        )
     if active_state not in {"inactive", "failed"} or sub_state not in {
         "dead",
         "failed",
     }:
-        return (
-            False,
+        return _fail(
             f"Unit {unit_name} not inactive "
             f"(ActiveState={active_state!r}, SubState={sub_state!r})",
+            load_state=load_state,
+            active_state=active_state,
+            sub_state=sub_state,
+            tasks_current=tasks,
+            cgroup_path=eff_cg or None,
         )
     if tasks not in {"0", "[not set]", "18446744073709551615"}:
-        return (
-            False,
+        return _fail(
             f"Unit {unit_name} TasksCurrent not zero/unset ({tasks!r})",
+            load_state=load_state,
+            active_state=active_state,
+            sub_state=sub_state,
+            tasks_current=tasks,
+            cgroup_path=eff_cg or None,
         )
-    if cgroup_rel:
-        if not cgroup_rel.startswith("/") or ".." in Path(cgroup_rel).parts:
-            return False, f"Invalid ControlGroup path for {unit_name}: {cgroup_rel!r}"
-        cg_dir = cgroup_root / cgroup_rel.lstrip("/")
+    if eff_cg:
+        if not eff_cg.startswith("/") or ".." in Path(eff_cg).parts:
+            return _fail(
+                f"Invalid ControlGroup path for {unit_name}: {eff_cg!r}",
+                load_state=load_state,
+                active_state=active_state,
+                sub_state=sub_state,
+                tasks_current=tasks,
+                cgroup_path=eff_cg,
+            )
+        cg_dir = cgroup_root / eff_cg.lstrip("/")
         if cg_dir.exists():
             try:
                 procs = (cg_dir / "cgroup.procs").read_text(encoding="utf-8").strip()
                 events = (cg_dir / "cgroup.events").read_text(encoding="utf-8")
             except FileNotFoundError:
-                return True, None
+                pass
             except OSError as exc:
-                return False, f"Cannot verify cgroup {cg_dir} emptiness: {exc}"
-            if procs or "populated 0" not in events:
-                return False, f"Unit cgroup {cg_dir} still populated"
-    return True, None
+                return _fail(
+                    f"Cannot verify cgroup {cg_dir} emptiness: {exc}",
+                    load_state=load_state,
+                    active_state=active_state,
+                    sub_state=sub_state,
+                    tasks_current=tasks,
+                    cgroup_path=eff_cg,
+                )
+            else:
+                if procs or "populated 0" not in events:
+                    return _fail(
+                        f"Unit cgroup {cg_dir} still populated",
+                        load_state=load_state,
+                        active_state=active_state,
+                        sub_state=sub_state,
+                        tasks_current=tasks,
+                        cgroup_path=eff_cg,
+                    )
+
+    return StopEvidence(
+        unit_name=unit_name,
+        verified_inactive=True,
+        load_state=load_state,
+        active_state=active_state,
+        sub_state=sub_state,
+        tasks_current=tasks,
+        cgroup_path=eff_cg or None,
+        cgroup_verified=True,
+        checked_utc=checked_utc,
+        boot_id=boot_id,
+        reason=None,
+    )
+
+
+def is_unit_confirmed_inactive(
+    systemctl_path: str | None,
+    unit_name: str | None,
+    *,
+    expected_cgroup: str | None = None,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> tuple[bool, str | None]:
+    """Fail-closed check confirming a named unit and its cgroup are inactive/absent."""
+    ev = verify_unit_stop_evidence(
+        systemctl_path,
+        unit_name,
+        expected_cgroup=expected_cgroup,
+        require_loaded_unit=False,
+        cgroup_root=cgroup_root,
+    )
+    return ev.verified_inactive, ev.reason
 
 
 def _force_stop_unit(
     systemctl_path: str,
     unit_name: str,
     *,
+    expected_cgroup: str | None = None,
     wait_timeout_sec: float = 2.0,
 ) -> tuple[bool, str | None]:
     """Terminate transient unit cgroup and confirm inactivity/cgroup absence."""
-    inactive, last_reason = is_unit_confirmed_inactive(systemctl_path, unit_name)
-    if inactive:
+    ev = verify_unit_stop_evidence(
+        systemctl_path, unit_name, expected_cgroup=expected_cgroup
+    )
+    if ev.verified_inactive:
         return True, None
+    last_reason = ev.reason
 
     for action in (
         [systemctl_path, "--user", "kill", "--signal=SIGKILL", unit_name],
@@ -1488,14 +2265,21 @@ def _force_stop_unit(
 
     deadline = time.monotonic() + wait_timeout_sec
     while time.monotonic() < deadline:
-        inactive, last_reason = is_unit_confirmed_inactive(systemctl_path, unit_name)
-        if inactive:
+        ev = verify_unit_stop_evidence(
+            systemctl_path, unit_name, expected_cgroup=expected_cgroup
+        )
+        if ev.verified_inactive:
             return True, None
+        last_reason = ev.reason
         time.sleep(0.05)
-    inactive, last_reason = is_unit_confirmed_inactive(systemctl_path, unit_name)
-    if inactive:
+    ev = verify_unit_stop_evidence(
+        systemctl_path, unit_name, expected_cgroup=expected_cgroup
+    )
+    if ev.verified_inactive:
         return True, None
-    return False, last_reason or f"Unit {unit_name} stop/cgroup absence unconfirmed"
+    return False, ev.reason or last_reason or (
+        f"Unit {unit_name} stop/cgroup absence unconfirmed"
+    )
 
 
 def _drain_stream_bounded(
@@ -1538,8 +2322,9 @@ def _write_best_effort_record(  # noqa: PLR0913
     started_utc: str,
     finished_utc: str,
     *,
-    max_record_files: int | None = None,
+    max_record_files: int = MAX_RECORD_FILES_PER_DIR,
 ) -> tuple[bool, str | None, str | None]:
+    """Write bounded redacted metadata without ever deleting or overwriting files."""
     if record_dir is None:
         return False, None, None
     try:
@@ -1552,9 +2337,21 @@ def _write_best_effort_record(  # noqa: PLR0913
         st = os.lstat(record_dir)
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
             raise OSError(f"Untrusted sandbox record directory: {record_dir}")
+
+        existing_count = sum(1 for _ in record_dir.glob("*.sandbox.json"))
+        if max_record_files > 0 and existing_count >= max_record_files:
+            return (
+                False,
+                None,
+                f"Record directory file cap reached ({existing_count}/"
+                f"{max_record_files}); existing files preserved",
+            )
+
         record_path = record_dir / f"{sandbox_id}.sandbox.json"
-        if record_path.is_symlink():
-            raise OSError(f"Refusing to write sandbox record to symlink: {record_path}")
+        if record_path.is_symlink() or record_path.exists():
+            raise OSError(
+                f"Refusing to overwrite existing/symlink record: {record_path}"
+            )
         rel_display = record_path.name
         if len(rel_display) > MAX_RESULTS_PATH_CHARS:
             rel_display = rel_display[:MAX_RESULTS_PATH_CHARS]
@@ -1564,28 +2361,27 @@ def _write_best_effort_record(  # noqa: PLR0913
             "finished_utc": finished_utc,
             "results_path": rel_display,
         }
+        encoded = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode(
+            "utf-8"
+        )
+        if len(encoded) > MAX_RECORD_BYTES:
+            return (
+                False,
+                None,
+                f"Sandbox record exceeds {MAX_RECORD_BYTES} byte cap; write skipped",
+            )
         tmp_path = record_dir / f".{sandbox_id}.{uuid4().hex}.tmp"
         fd = os.open(
             tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600
         )
         try:
-            os.write(
-                fd,
-                (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode(
-                    "utf-8"
-                ),
-            )
+            os.write(fd, encoded)
         finally:
             os.close(fd)
-        os.replace(tmp_path, record_path)
-        if max_record_files is not None and max_record_files > 0:
-            existing = sorted(
-                (p for p in record_dir.glob("*.sandbox.json") if not p.is_symlink()),
-                key=lambda p: p.stat().st_mtime_ns,
-            )
-            excess = len(existing) - max_record_files
-            for old_path in existing[: max(0, excess)]:
-                old_path.unlink(missing_ok=True)
+        try:
+            os.link(tmp_path, record_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
     except OSError as exc:
         return False, None, f"Best-effort sandbox record write failed: {exc}"
     return True, rel_display, None
@@ -1620,16 +2416,13 @@ def _refusal_result(  # noqa: PLR0913
     )
     if not record_enabled or record_dir is None:
         return base
-    max_rec_files = (
-        MAX_DEFAULT_RECORD_FILES if record_dir == default_record_dir() else None
-    )
     written, rel_path, warn = _write_best_effort_record(
         record_dir,
         sandbox_id,
         base,
         started_utc,
         finished_utc,
-        max_record_files=max_rec_files,
+        max_record_files=MAX_RECORD_FILES_PER_DIR,
     )
     return replace(
         base,
@@ -1653,6 +2446,8 @@ class _ExecutionOutcome:
     unit_launched: bool
     cleanup_confirmed: bool
     cleanup_error: str | None
+    cgroup_path: str | None = None
+    stop_evidence: StopEvidence | None = None
 
 
 def _create_run_marker_file(ledger_dir: Path, sandbox_id: str) -> Path:
@@ -1692,6 +2487,20 @@ def _read_marker_lines(marker_path: Path) -> tuple[list[str] | None, str | None]
         os.close(fd)
 
 
+def _extract_cgroup_path(
+    marker_lines: list[str] | None, start_nonce: str
+) -> str | None:
+    if not marker_lines:
+        return None
+    prefix = f"CGROUP_PATH:{start_nonce}:"
+    for ln in marker_lines:
+        if ln.startswith(prefix):
+            val = ln[len(prefix) :].strip()
+            if val.startswith("/") and ".." not in Path(val).parts:
+                return val
+    return None
+
+
 def _classify_execution_outcome(  # noqa: PLR0911, PLR0913
     *,
     marker_lines: list[str] | None,
@@ -1701,25 +2510,39 @@ def _classify_execution_outcome(  # noqa: PLR0911, PLR0913
     timed_out: bool,
     stderr: str,
 ) -> tuple[str, bool, str | None]:
-    """Classify execution status & command_executed from positive start marker."""
+    """Classify execution status from positive start marker using fixed reasons.
+
+    Never embeds raw ``stderr`` into ``refusal_reason`` (which may be persisted).
+    ``command_executed=True`` records that pre-exec checks passed and ``exec`` was
+    reached; success still requires ``returncode == 0`` and confirmed cleanup.
+    """
+    _ = stderr  # intentionally excluded from persisted refusal_reason
     if marker_lines is None:
         return (
             "unknown",
             False,
-            marker_err or "Sandbox start marker unreadable; execution uncertain",
+            "sandbox_start_marker_unreadable"
+            if marker_err
+            else "sandbox_start_marker_missing",
         )
 
     cgroup_fail_prefix = f"CGROUP_FAIL:{start_nonce}:"
+    mount_fail_prefix = f"MOUNT_FAIL:{start_nonce}:"
     cgroup_ok_line = f"CGROUP_OK:{start_nonce}"
     started_line = f"STARTED:{start_nonce}"
 
     for ln in marker_lines:
         if ln.startswith(cgroup_fail_prefix):
-            detail = ln[len(cgroup_fail_prefix) :]
             return (
                 "refused",
                 False,
-                f"Per-unit cgroup/scratch validation failed before payload: {detail}",
+                "sandbox_per_unit_cgroup_or_scratch_validation_failed",
+            )
+        if ln.startswith(mount_fail_prefix):
+            return (
+                "refused",
+                False,
+                "sandbox_per_run_mount_containment_validation_failed",
             )
 
     if started_line in marker_lines:
@@ -1730,38 +2553,36 @@ def _classify_execution_outcome(  # noqa: PLR0911, PLR0913
         if returncode in {137, -9}:
             return "resource_exhausted", True, None
         if returncode is None:
-            return "unknown", True, "Sandbox process return code unavailable"
+            return "unknown", True, "sandbox_process_returncode_unavailable"
         return "failed", True, None
 
-    err_snip = stderr.strip()[:200]
     if cgroup_ok_line in marker_lines:
         if timed_out:
             return (
                 "unknown",
                 False,
-                "Sandbox timed out during bwrap setup before payload start",
+                "sandbox_timed_out_during_bwrap_setup_before_exec",
             )
         return (
             "refused",
             False,
-            f"Sandbox bwrap setup failed before payload execution: {err_snip}",
+            "sandbox_bwrap_setup_or_marker_write_failed_before_exec",
         )
 
-    # Neither CGROUP_OK nor CGROUP_FAIL nor STARTED was observed.
     if timed_out or returncode in {0, None}:
         return (
             "unknown",
             False,
-            "Sandbox launch outcome uncertain (missing pre-exec start marker)",
+            "sandbox_launch_uncertain_missing_preexec_marker",
         )
     return (
         "refused",
         False,
-        f"Sandbox systemd launch failed before pre-exec validation: {err_snip}",
+        "sandbox_systemd_launch_failed_before_preexec",
     )
 
 
-def _execute_systemd_bwrap(  # noqa: PLR0913
+def _execute_systemd_bwrap(  # noqa: PLR0913, PLR0915
     cmd: list[str],
     *,
     systemctl_path: str,
@@ -1770,7 +2591,7 @@ def _execute_systemd_bwrap(  # noqa: PLR0913
     marker_path: Path,
     start_nonce: str,
 ) -> _ExecutionOutcome:
-    """Run bounded-drain systemd+bwrap unit and confirm unit/cgroup termination."""
+    """Run bounded-drain systemd+bwrap unit and collect verified StopEvidence."""
     timed_out = False
     returncode: int | None = None
     out_chunks: list[bytes] = []
@@ -1800,10 +2621,12 @@ def _execute_systemd_bwrap(  # noqa: PLR0913
             stderr=str(exc),
             stdout_truncated=False,
             stderr_truncated=False,
-            refusal_reason=f"Failed to launch systemd-run before payload start: {exc}",
+            refusal_reason="sandbox_popen_failed_before_launch",
             unit_launched=False,
             cleanup_confirmed=True,
             cleanup_error=None,
+            cgroup_path=None,
+            stop_evidence=None,
         )
 
     t_out = threading.Thread(
@@ -1821,6 +2644,10 @@ def _execute_systemd_bwrap(  # noqa: PLR0913
 
     cleanup_confirmed = False
     cleanup_error: str | None = None
+    cgroup_path: str | None = None
+    stop_evidence: StopEvidence | None = None
+    marker_lines: list[str] | None = None
+    marker_err: str | None = None
     try:
         returncode = proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
@@ -1835,10 +2662,20 @@ def _execute_systemd_bwrap(  # noqa: PLR0913
         except subprocess.TimeoutExpired:
             returncode = None
     finally:
-        cleanup_confirmed, cleanup_error = _force_stop_unit(systemctl_path, unit_name)
+        marker_lines, marker_err = _read_marker_lines(marker_path)
+        cgroup_path = _extract_cgroup_path(marker_lines, start_nonce)
+        cleanup_confirmed, cleanup_error = _force_stop_unit(
+            systemctl_path, unit_name, expected_cgroup=cgroup_path
+        )
+        if cleanup_confirmed:
+            stop_evidence = verify_unit_stop_evidence(
+                systemctl_path, unit_name, expected_cgroup=cgroup_path
+            )
+            if not stop_evidence.verified_inactive:
+                cleanup_confirmed = False
+                cleanup_error = stop_evidence.reason
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
-        marker_lines, marker_err = _read_marker_lines(marker_path)
         try:
             marker_path.unlink(missing_ok=True)
         except OSError:
@@ -1867,6 +2704,8 @@ def _execute_systemd_bwrap(  # noqa: PLR0913
         unit_launched=True,
         cleanup_confirmed=cleanup_confirmed,
         cleanup_error=cleanup_error,
+        cgroup_path=cgroup_path,
+        stop_evidence=stop_evidence,
     )
 
 
@@ -1963,11 +2802,23 @@ def run_sandbox(  # noqa: PLR0913, PLR0915
     try:
         marker_path = _create_run_marker_file(eff_admission_dir, sandbox_id)
     except OSError as exc:
-        ledger.release(sandbox_id)
+        ledger.abort_pre_launch(sandbox_id)
         return _refuse(f"Cannot prepare trusted pre-exec marker file: {exc}")
 
+    marked_launched, launch_mark_err = ledger.mark_launched(sandbox_id)
+    if not marked_launched:
+        try:
+            marker_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return _refuse(launch_mark_err or "Cannot transition reservation to launched")
+
     bwrap_cmd = _build_bwrap_args(
-        backend.bwrap_path, argv, mounts, start_nonce=start_nonce
+        backend.bwrap_path,
+        argv,
+        mounts,
+        start_nonce=start_nonce,
+        limits=eff_limits,
     )
     full_cmd = _build_systemd_command(
         backend,
@@ -1988,32 +2839,57 @@ def run_sandbox(  # noqa: PLR0913, PLR0915
             start_nonce=start_nonce,
         )
     except BaseException:
-        # On supervisor interruption, release only if unit is confirmed inactive.
-        stopped_ok, stop_err = _force_stop_unit(backend.systemctl_path, unit_name)
-        if stopped_ok:
-            ledger.release(sandbox_id)
-        else:
-            ledger.mark_unconfirmed(sandbox_id, error=stop_err)
+        # On supervisor abnormality, NEVER casually release the reservation;
+        # attempt unit stop and retain slot for explicit user reclaim.
+        _stopped_ok, stop_err = _force_stop_unit(backend.systemctl_path, unit_name)
+        ledger.mark_unconfirmed(
+            sandbox_id,
+            error=stop_err or "supervisor_interrupted_or_failed",
+            cleanup_status="supervisor_error",
+        )
         try:
             marker_path.unlink(missing_ok=True)
         except OSError:
             pass
         raise
 
-    if outcome.cleanup_confirmed:
-        released, release_err = ledger.release(sandbox_id)
+    if not outcome.unit_launched:
+        # Popen failed before unit launch; still verify unit is inactive before release.
+        ev_pre = verify_unit_stop_evidence(backend.systemctl_path, unit_name)
+        released, release_err = ledger.release_after_verified_stop(
+            sandbox_id, evidence=ev_pre
+        )
         if released:
-            cleanup_status = (
-                "confirmed_inactive" if outcome.unit_launched else "not_started"
-            )
+            cleanup_status = "not_started"
             cleanup_error = None
         else:
+            ledger.mark_unconfirmed(sandbox_id, error=release_err)
+            cleanup_status = "release_failed"
+            cleanup_error = release_err
+    elif outcome.cleanup_confirmed and outcome.stop_evidence is not None:
+        released, release_err = ledger.release_after_verified_stop(
+            sandbox_id, evidence=outcome.stop_evidence
+        )
+        if released:
+            cleanup_status = "confirmed_inactive"
+            cleanup_error = None
+            _reset_failed_unit_best_effort(backend.systemctl_path, unit_name)
+        else:
+            ledger.mark_unconfirmed(
+                sandbox_id,
+                error=release_err,
+                cgroup_path=outcome.cgroup_path,
+            )
             cleanup_status = "release_failed"
             cleanup_error = release_err
     else:
         # Keep reservation whenever unit stop/cgroup absence is unconfirmed so
         # subsequent runs cannot reuse potentially live capacity.
-        ledger.mark_unconfirmed(sandbox_id, error=outcome.cleanup_error)
+        ledger.mark_unconfirmed(
+            sandbox_id,
+            error=outcome.cleanup_error,
+            cgroup_path=outcome.cgroup_path,
+        )
         cleanup_status = "unconfirmed_stop"
         cleanup_error = (
             outcome.cleanup_error or f"Unit {unit_name} stop/cgroup absence unconfirmed"
@@ -2051,16 +2927,13 @@ def run_sandbox(  # noqa: PLR0913, PLR0915
     if not record_enabled or record_dir is None:
         return base
 
-    max_rec_files = (
-        MAX_DEFAULT_RECORD_FILES if record_dir == default_record_dir() else None
-    )
     written, rel_path, warn = _write_best_effort_record(
         record_dir,
         sandbox_id,
         base,
         started_utc,
         finished_utc,
-        max_record_files=max_rec_files,
+        max_record_files=MAX_RECORD_FILES_PER_DIR,
     )
     total_ms = (time.perf_counter() - t0) * 1000.0
     return replace(

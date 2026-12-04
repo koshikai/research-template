@@ -14,6 +14,7 @@ from ai_research_template.sandbox import (
     default_record_dir,
     measure_sandbox_overhead,
     probe_sandbox_backend,
+    reclaim_sandbox_slots,
     run_sandbox,
 )
 
@@ -67,6 +68,17 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         cold_samples=args.cold_samples,
         warm_samples=args.warm_samples,
         target_median_overhead_ms=args.target_ms,
+    )
+    print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    return 0 if report.ok else 1
+
+
+def _cmd_reclaim(args: argparse.Namespace) -> int:
+    report = reclaim_sandbox_slots(
+        admission_dir=args.admission_dir,
+        sandbox_id=args.sandbox_id,
+        dry_run=args.dry_run,
+        stop_first=args.stop_first,
     )
     print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     return 0 if report.ok else 1
@@ -136,6 +148,15 @@ def main(argv: list[str] | None = None) -> int:
     bench.add_argument("--target-ms", type=float, default=50.0)
     bench.add_argument("command", nargs=argparse.REMAINDER)
 
+    rec_p = sub.add_parser(
+        "reclaim",
+        help="Explicitly inspect/reclaim retained admission slots after verified stop",
+    )
+    rec_p.add_argument("--admission-dir", type=Path, default=None)
+    rec_p.add_argument("--sandbox-id", type=str, default=None)
+    rec_p.add_argument("--dry-run", action="store_true")
+    rec_p.add_argument("--stop-first", action="store_true")
+
     run_p = sub.add_parser("run", help="Run a command in Sandbox mode")
     run_p.add_argument(
         "--profile",
@@ -166,6 +187,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_probe()
     if args.subcommand == "benchmark":
         return _cmd_benchmark(args)
+    if args.subcommand == "reclaim":
+        return _cmd_reclaim(args)
     return _cmd_run(args)
 
 
