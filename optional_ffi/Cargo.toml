@@ -1,0 +1,12 @@
+[package]
+name = "boolean_shift_invert_ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "boolean_shift_invert_ffi"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "=0.24.2", features = ["extension-module"] }

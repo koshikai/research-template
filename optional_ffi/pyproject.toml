@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.16,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "boolean-shift-invert-ffi"
+version = "0.1.0"
+description = "Optional PyO3 + maturin FFI extension for deterministic Boolean shift-invert evaluation"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = []
+
+[tool.maturin]
+module-name = "boolean_shift_invert_ffi"
+features = ["pyo3/extension-module"]
+locked = true
