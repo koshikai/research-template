@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "document_state": "draft",
+  "decision_state": "not_applicable",
+  "run_state": "completed",
+  "layer": "exploration",
+  "record_category": "research",
+  "source_sha": "1e59eed68ff4932ad03b12ef6230a36837c94bef",
+  "executing_commit": "6979d9802a512925706cc6c1eb37e8f184457bcf",
+  "blanket_legacy_evidence": "exact",
+  "claims": [
+    {
+      "local_id": "finite_part",
+      "statement": "n=3 の有限全数計算で不動点 0。",
+      "evidence_class": "finite_exhaustive",
+      "legacy_evidence": "exact",
+      "sources": [{"ref": "scripts/run_cpu_example.py"}]
+    },
+    {
+      "local_id": "hyp_part",
+      "statement": "一般の n でも不動点 0 と推測する。",
+      "evidence_class": "hypothesis",
+      "legacy_evidence": "exploratory",
+      "sources": [{"ref": "docs/examples/contracts/sample_study.md"}]
+    }
+  ]
+}

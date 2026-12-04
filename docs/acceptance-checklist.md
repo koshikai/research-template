@@ -22,7 +22,7 @@
 ## 3. P0: 文書・主張契約
 
 - [ ] `document_state`, `decision_state`, `run_state`, `evidence_class`, `layer` が分離され、検証器とフィクスチャ（正常系・異常系）がテストされる。
-- [ ] 主張ローカル ID、出典、`source_sha != executing_commit`、自己 SHA 禁止、混合主張の一括 `exact` 禁止、lint による証拠昇格禁止がテストされる。
+- [ ] 主張ローカル ID、出典、`source_sha` と `executing_commit` のフィールド分離（同一コミット記録での同値・別コミットでの異値の両正常系を受理）、自己 SHA 禁止、混合主張の一括 `exact` 禁止、lint による証拠昇格禁止がテストされる。
 - [ ] `lean_checked` / `paper_proof` / `finite_exhaustive` / `empirical` / `hypothesis` から旧区分 `exact` / `empirical` / `exploratory` への明示マップが動作する。
 
 ## 4. P1: 合成可能プロファイルと実測検証

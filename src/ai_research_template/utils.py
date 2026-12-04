@@ -1,21 +1,63 @@
 """Utility functions for experiment management.
 
-This module provides helper functions for:
-- Logging setup (file and console output)
-- Result saving (JSON format)
+This module preserves the original public call forms while enforcing run
+immutability, path confinement, and v2 manifest integrity via ``run_integrity``.
 """
+
+from __future__ import annotations
 
 import json
 import logging
-import os
-import platform
-import subprocess
-import sys
 from datetime import UTC, datetime
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+from ai_research_template.run_integrity import (
+    ProvenanceOptions,
+    ResumeDecision,
+    RunGuardedFileHandler,
+    RunImmutabilityError,
+    RunPathError,
+    RunVerificationError,
+    RunVerificationReport,
+    build_provenance,
+    complete_run_guarded,
+    fail_run,
+    initialize_run_state,
+    load_run,
+    resume_or_branch_run,
+    run_lock,
+    save_artifact,
+    validate_experiment_name,
+    validate_run_dir,
+    verify_run,
+    write_params_guarded,
+    write_results_guarded,
+)
+
+__all__ = [
+    "ProvenanceOptions",
+    "ResumeDecision",
+    "RunGuardedFileHandler",
+    "RunImmutabilityError",
+    "RunPathError",
+    "RunVerificationError",
+    "RunVerificationReport",
+    "complete_run",
+    "current_timestamp",
+    "fail_run",
+    "load_run",
+    "prepare_output_dir",
+    "resume_or_branch_run",
+    "run_provenance",
+    "save_artifact",
+    "save_params",
+    "save_results",
+    "setup_logger",
+    "update_latest_symlink",
+    "verify_run",
+]
 
 
 def current_timestamp() -> str:
@@ -50,139 +92,120 @@ def prepare_output_dir(
       outputs/<experiment_name>/<run_id>/
         logs/
         artifacts/
+        state.json
         metrics.json
         params.json
         manifest.json
     """
+    safe_exp = validate_experiment_name(experiment_name)
     output_root_path = Path(output_root)
-    exp_root = output_root_path / experiment_name
+    if output_root_path.is_symlink():
+        raise RunPathError(f"Output root must not be a symlink: {output_root_path}")
+    output_root_path.mkdir(parents=True, exist_ok=True)
+    exp_root = output_root_path / safe_exp
+    if exp_root.is_symlink():
+        raise RunPathError(f"Experiment directory must not be a symlink: {exp_root}")
+
     ts = timestamp or current_timestamp()
+    if "/" in ts or "\\" in ts or ".." in ts or "\x00" in ts:
+        raise RunPathError(f"Invalid timestamp: {ts!r}")
+
     output_dir = exp_root / f"{ts}-{uuid4().hex}"
     output_dir.mkdir(parents=True, exist_ok=False)
     (output_dir / "logs").mkdir(exist_ok=True)
     (output_dir / "artifacts").mkdir(exist_ok=True)
-
+    initialize_run_state(
+        output_dir,
+        output_root=output_root_path,
+        experiment_name=safe_exp,
+    )
     return output_dir
 
 
 def setup_logger(output_dir: Path, name: str = "experiment") -> logging.Logger:
-    """Set up a logger that writes to both file and console.
+    """Set up a run-locked logger that refuses writes after run finalization."""
+    if output_dir.is_symlink():
+        raise RunPathError(f"Run directory must not be a symlink: {output_dir}")
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-    Creates a logger with two handlers:
-    - File handler: writes detailed logs to {output_dir}/logs/experiment.log
-    - Console handler: writes simplified messages to stdout
+    with run_lock(output_dir) as canonical_dir:
+        manifest_path = canonical_dir / "manifest.json"
+        if manifest_path.is_symlink():
+            raise RunPathError(f"Manifest path must not be a symlink: {manifest_path}")
+        if manifest_path.exists():
+            raise RunImmutabilityError(
+                f"Cannot attach logger to completed run: {canonical_dir}"
+            )
+        state_path = canonical_dir / "state.json"
+        if state_path.exists() and not state_path.is_symlink():
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(state, dict) and state.get("run_state") in {
+                "completed",
+                "failed",
+            }:
+                raise RunImmutabilityError(
+                    f"Cannot attach logger to finalized run ({state.get('run_state')})"
+                )
 
-    Args:
-        output_dir: Directory where the log file will be created.
-        name: Name of the logger (default: "experiment").
+        log_dir = canonical_dir / "logs"
+        if log_dir.is_symlink():
+            raise RunPathError(f"Log directory must not be a symlink: {log_dir}")
+        log_dir.mkdir(exist_ok=True)
+        log_file = log_dir / "experiment.log"
+        if log_file.is_symlink():
+            raise RunPathError(f"Log file must not be a symlink: {log_file}")
 
-    Returns:
-        Configured logger instance.
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.INFO)
+        for existing in list(logger.handlers):
+            logger.removeHandler(existing)
+            existing.close()
 
-    Example:
-        >>> logger = setup_logger(Path("outputs/exp1"))
-        >>> logger.info("Starting experiment")
-    """
-    logger = logging.getLogger(name)
-    logger.setLevel(logging.INFO)
-    logger.handlers = []  # Clear existing handlers
+        fh = RunGuardedFileHandler(canonical_dir, log_file)
+        fh.setFormatter(
+            logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+        )
+        logger.addHandler(fh)
 
-    log_dir = output_dir / "logs"
-    log_dir.mkdir(exist_ok=True)
-
-    # File handler with detailed format
-    fh = logging.FileHandler(log_dir / "experiment.log")
-    fh.setFormatter(
-        logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
-    )
-    logger.addHandler(fh)
-
-    # Console handler with simple format
-    ch = logging.StreamHandler()
-    ch.setFormatter(logging.Formatter("%(message)s"))
-    logger.addHandler(ch)
+        ch = logging.StreamHandler()
+        ch.setFormatter(logging.Formatter("%(message)s"))
+        logger.addHandler(ch)
 
     return logger
 
 
-def run_provenance(config_path: str | None = None) -> dict[str, Any]:
-    """Capture the code and environment before running the computation."""
-    repository = Path(__file__).resolve().parents[2]
-    commit = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=repository,
-        capture_output=True,
-        text=True,
-        check=False,
+def run_provenance(
+    config_path: str | None = None,
+    *,
+    repository: Path | str | None = None,
+    source_sha: str | None = None,
+    options: ProvenanceOptions | None = None,
+) -> dict[str, Any]:
+    """Capture code and runtime provenance without assuming ``__file__`` is the repo."""
+    return build_provenance(
+        config_path=config_path,
+        repository=repository,
+        source_sha=source_sha,
+        options=options,
     )
-    status = subprocess.run(
-        ["git", "status", "--porcelain"],
-        cwd=repository,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    lockfile = repository / "uv.lock"
-    return {
-        "schema_version": 1,
-        "lock_sha256": sha256(lockfile.read_bytes()).hexdigest()
-        if lockfile.is_file()
-        else None,
-        "started_utc": datetime.now(UTC).isoformat(),
-        "git_commit": commit.stdout.strip() if commit.returncode == 0 else None,
-        "git_dirty": bool(status.stdout) if status.returncode == 0 else None,
-        "argv": sys.argv,
-        "cwd": str(Path.cwd()),
-        "config_path": config_path,
-        "python": platform.python_version(),
-        "platform": platform.platform(),
-    }
 
 
-def complete_run(output_dir: Path, provenance: dict[str, Any]) -> None:
+def complete_run(
+    output_dir: Path,
+    provenance: dict[str, Any],
+    *,
+    output_root: Path | str | None = None,
+) -> None:
     """Publish a run once its parameter and metric files are readable."""
-    for filename in ("params.json", "metrics.json"):
-        path = output_dir / filename
-        with path.open(encoding="utf-8") as file:
-            if not isinstance(json.load(file), dict):
-                raise ValueError(f"Expected a JSON object in {path}")
-    manifest = {
-        **provenance,
-        "run_id": output_dir.name,
-        "finished_utc": datetime.now(UTC).isoformat(),
-        "params": "params.json",
-        "metrics": "metrics.json",
-    }
-    pending = output_dir / f".manifest-{uuid4().hex}.tmp"
-    try:
-        pending.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        os.link(pending, output_dir / "manifest.json")
-    finally:
-        pending.unlink(missing_ok=True)
-    update_latest_symlink(output_dir.parent / "latest", output_dir)
-    update_latest_symlink(output_dir.parent.parent / "latest", output_dir)
+    validate_run_dir(output_dir)
+    complete_run_guarded(output_dir, provenance, output_root=output_root)
 
 
 def save_results(results: dict[str, Any], output_dir: Path) -> None:
-    """Save experiment results as a JSON file.
-
-    Creates the output directory if it doesn't exist and saves
-    the results to metrics.json with pretty formatting.
-
-    Args:
-        results: Dictionary containing experiment results.
-        output_dir: Directory where metrics.json will be saved.
-
-    Example:
-        >>> results = {"metrics": {"mse": 0.05}, "config": {"lr": 0.01}}
-        >>> save_results(results, Path("outputs/exp1"))
-    """
-    output_dir.mkdir(parents=True, exist_ok=True)
-    with open(output_dir / "metrics.json", "w", encoding="utf-8") as f:
-        json.dump(results, f, indent=4)
+    """Save experiment results as ``metrics.json``, refusing finalized runs."""
+    write_results_guarded(results, output_dir)
 
 
 def save_params(params: dict[str, Any], output_dir: Path) -> None:
-    """Save experiment parameters as a JSON file."""
-    with open(output_dir / "params.json", "w", encoding="utf-8") as f:
-        json.dump(params, f, indent=4)
+    """Save experiment parameters as ``params.json``, refusing finalized runs."""
+    write_params_guarded(params, output_dir)

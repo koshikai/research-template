@@ -81,12 +81,13 @@ docs/
 
 ## 3. P0: 文書・主張契約インターフェース（`contracts.py`）
 
-- 5 つの直交列挙:
+- 6 つの直交列挙:
   - `DocumentState`: `draft`, `review`, `approved`, `superseded`, `archived`
   - `DecisionState`: `proposed`, `accepted`, `rejected`, `superseded`, `not_applicable`
   - `RunState`: `incomplete`, `failed`, `completed`, `not_applicable`
   - `EvidenceClass`: `lean_checked`, `paper_proof`, `finite_exhaustive`, `empirical`, `hypothesis`
-  - `KnowledgeLayer`: `theory`, `specification`, `experiment`, `synthesis`, `operations`
+  - `ResearchLayer`: `exploration`, `confirmation`（探索/確認の実行・研究層）
+  - `RecordCategory`: `research`, `template`, `operations`, `generated`, `raw`, `secret`（コーパス収容区分。`layer` と分離）
 - 旧区分マップ（昇格禁止・降格のみ可）:
   - `lean_checked` -> `exact`
   - `paper_proof` -> `exact`（ただし未形式化であることを属性保持）
@@ -117,7 +118,7 @@ docs/
   - 禁止パス・パターン（`docs/templates/`, `docs/examples/`, `outputs/`, `raw/`, `logs/`, `.env`, `secret`, `token`, 生成 HTML）と `source_sha` / `blob_sha256` 不一致を拒否する。
 - **読み取り専用モック MCP**:
   - `OfflineMockMcp`: `search_documents(query, *, kind=None)`, `get_document(doc_key)`, `list_proof_statements(doc_key)`, `get_proof_dependencies(statement_id)`
-  - `validate_proof_review(review, document_body)` で `bodyHash == sha256(body)` と全 `evidence={start, end, quote}` の厳密スライス一致を検証する。
+  - `validate_proof_review(review, document_body)` で `mathkb/src/lib/proofGraph.ts:62-91@f99e59c0463aa82b916264b64851efb0e60bca98` の実仕様どおり、`bodyHash == sha256(utf8(body))`、`re.split(r"\r?\n", body)` の 1 始まり両端含む行範囲 `start..end` に対する `quote in "\n".join(lines[start - 1 : end])`、重複 local ID 禁止、`proves` 参照実在、および `use.evidence` が所属 `proof.evidence` 行範囲内であることを検証する。
 - **Research Hub マニフェスト**:
   - `build_hub_manifest(...)` / `validate_hub_manifest(manifest)`
   - 正本（`md`, `csv`, `json`, `tex`, `lean`）と派生（`html`）を明示分離し、選定済み集計のみを受理する。

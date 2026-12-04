@@ -96,3 +96,13 @@
 2. P0 → P1 → P2 → README/CI の順で縦断 MVP を実装し、ローカル CPU で全テストを検証する。
 3. スコープ変更や環境制約が生じた場合は、本 ADR の「追記」節またはチェックポイント文書に根拠と理由を残す。
 4. 見直し条件: `maturin` や `lean`/`lake` が整備された環境で FFI / Lean 実検証を追加する段階、または既存リポジトリへ正式採用・タグ付けを行う段階で改訂する。
+
+## 2026-12-04 設計レビュー反映追記
+
+独立設計レビューおよび原文再確認（`mathkb/src/lib/proofGraph.ts:62-91@f99e59c0463aa82b916264b64851efb0e60bca98`, `bn-transfer-edge-control/docs/research_iteration_workflow.md:1-50@1f1a13ea742113d1063fb6963b13274d7d30d1c4`）を受け、次を明確化する。
+
+1. **同一 run ロック統一**: `save_params`, `save_results`, `save_artifact`, `setup_logger`, 保持済み `RunGuardedFileHandler.emit`, `complete_run`, `fail_run` の全書き込み・完了経路を同一 run ロック下で直列化する。
+2. **`latest` 更新境界の厳守**: `prepare_output_dir` が記録した `output_root`（または明示指定 `output_root`）の外側へ `latest` シンボリックリンクを作成・更新しない。
+3. **MathKB `proofGraph` span 実仕様の厳守**: `body.split(/\r?\n/)` による 1 始まり両端含む行番号 `start`..`end` に対し、`lines[start-1:end].join("\n")` が `quote` を含むこと、および `bodyHash == sha256(utf8(body))` を検証する。文字オフセット仕様は新設せず、CRLF・日本語フィクスチャで実仕様を検証する。
+4. **`layer` と `record_category` の分離**: 既存研究の探索/確認軸である `layer`（`exploration` / `confirmation`）と、コーパス収容区分である `record_category`（`research` / `template` / `operations` / `generated` / `raw` / `secret`）は独立した別軸として扱い、混在させない。
+5. **P0 最優先と未実装の明示**: P0（run 不変性・文書主張契約）を最優先で堅牢化し、未導入ツール依存の任意機能（`maturin` FFI ビルド、`lean`/`lake` 形式検証、本番 Hub UI、実 DB 接続）は未実装・`pending` と明示する。
