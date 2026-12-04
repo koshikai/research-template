@@ -246,9 +246,7 @@ def validate_claim(claim: dict[str, Any]) -> ValidationResult:
     return ValidationResult(ok=not errors, errors=errors, warnings=warnings)
 
 
-def _effective_claim_legacy(
-    claim: dict[str, Any], ev: EvidenceClass
-) -> LegacyEvidence:
+def _effective_claim_legacy(claim: dict[str, Any], ev: EvidenceClass) -> LegacyEvidence:
     """Return explicit claim legacy_evidence (never stronger than default map)."""
     default_legacy = EVIDENCE_TO_LEGACY[ev]
     raw_legacy = claim.get("legacy_evidence")
