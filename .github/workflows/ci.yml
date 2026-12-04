@@ -30,11 +30,11 @@ jobs:
       - name: Run Type Check
         run: uv run --locked ty check
 
-      - name: Warm uv cache for the offline scaffold lock
+      - name: Warm uv cache for the offline scaffold checks
         run: |
           warm="$(mktemp -d)"
-          printf '%s\n' '[project]' 'name = "warm"' 'version = "0.1.0"' 'requires-python = ">=3.13,<3.14"' 'dependencies = []' '' '[dependency-groups]' 'dev = ["pytest>=8.0.0", "ruff>=0.9.0", "ty>=0.0.17"]' > "$warm/pyproject.toml"
-          ( cd "$warm" && uv lock )
+          uv run --locked python scripts/scaffold_project.py "$warm/warm_proj" warm_proj --profile python-uv
+          ( cd "$warm/warm_proj" && uv lock && uv sync --locked )
 
       - name: Run Tests
         run: uv run --locked pytest

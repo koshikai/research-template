@@ -90,6 +90,11 @@ def test_python_uv_profile_generates_real_lock_and_runs_isolated_uv_checks(
             text=True,
             check=False,
         )
+        if proc.returncode != 0 and "wasn't found in the cache" in (proc.stderr or ""):
+            pytest.skip(
+                "offline uv needs downloads missing from this machine's cache: "
+                + " ".join(cmd[1:])
+            )
         assert proc.returncode == 0, f"{cmd}: {proc.stdout}\n{proc.stderr}"
     assert (dest / ".venv").is_dir()
 
