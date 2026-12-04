@@ -75,12 +75,13 @@ MathKB JSONL 出力、読み取り専用モック MCP、Research Hub マニフ�
 
 - 計画・レビュー・テスト・Lean 不要で、任意の 1 ローカル CLI コマンド（`argv`）を隔離実行できる。
 - dirty worktree でも実行可能だが、リポジトリ全体・`$HOME`・`.git/config` 等を自動マウントしない。明示指定された非秘密の通常ファイル（非シンボリックリンク・非ディレクトリ・非ソケット・非デバイス）のみを読み取り専用マウント（`/inputs/<name>`）する。
-- 最小 allowlist OS ランタイム（`/usr/bin`, `/usr/lib`, 任意 `/usr/lib64` およびシンボリックリンク。`/usr/local`, `/etc`, `/home`, `/run`, `/mnt`, `/var` は除外）と `bwrap --remount-ro /` によりルートを読み取り専用化し、書き込み可能 FS は単一のカーネル強制 tmpfs（`TemporaryFileSystem=/dev/shm:size=...,nr_inodes=...` を `/work` と `/tmp` へバインド、ホスト `/tmp` 入力と競合しない）のみに限定する。
+- 最小 allowlist OS ランタイム（`/usr/bin`, `/usr/lib`, 任意 `/usr/lib64` およびシンボリックリンク。`/usr/local`, `/etc`, `/home`, `/run`, `/mnt`, `/var` は除外）と `bwrap --remount-ro /` によりルートを読み取り専用化する。無制限 tmpfs を作る `bwrap --dev /dev` は使用せず、読み取り専用 `/` 上の `/dev` に検証済みの最小文字デバイスノード（`/dev/null`, `/dev/zero`, `/dev/urandom`）と stdio シンボリックリンクのみを配置し、書き込み可能な通常ファイル領域は単一のカーネル強制 tmpfs（`TemporaryFileSystem=/dev/shm:size=...,nr_inodes=...` を `/work`, `/tmp`, `/dev/shm` の 3 箇所へ同一マウントとしてバインド、ホスト `/tmp` 入力と競合しない）のみに限定する。
 - `systemd-run --user --expand-environment=no` と `bwrap --clearenv` により、引数内 `$VAR` 展開・環境変数・資格情報・ホストソケット・FD の継承を遮断する。
-- 既定で外向き通信を遮断し（`bwrap --unshare-net` により独立 loopback のみ・経路ゼロ）、`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`、`LockPersonality=yes`、`RestrictRealtime=yes`、`SystemCallArchitectures=native` により不要なアドレスファミリ（`AF_VSOCK` 等）および syscall 経路を遮断する。
-- ペイロード起動前に信頼済みプローブで実効制限・tmpfs・read-only root・経路・フィルタを検証し、失敗時は `command_executed=false` で fail-closed 拒否する。
+- 既定で外向き通信を遮断し（`bwrap --unshare-net` により独立 loopback のみ・経路ゼロ）、`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`、`SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register`、`LockPersonality=yes`、`RestrictRealtime=yes`、`SystemCallArchitectures=native` により不要なアドレスファミリ（`AF_VSOCK` 等）および `io_uring` 等の不要経路を削減する（ただしカーネル全 syscall に対する VM 級の完全隔離までは主張しない）。
+- 信頼済み事前プローブ（`probe_sandbox_backend(..., verify_live=True)`）は、実起動した transient unit 上でカーネル cgroup v2 実ファイル（`cpu.max`, `memory.max`, `memory.swap.max`, `pids.max`）、systemd ユニット属性（`RuntimeMaxUSec`, `KillMode`, `OOMPolicy`）、`/work`・`/tmp`・`/dev/shm` の単一上限付き tmpfs、`/`・`/dev`・`/proc` への 1 バイト書き込み拒否、`/proc/self/mountinfo` の `rw` マウント許可一覧、経路ゼロ、`AF_VSOCK` 拒否、および終了確認を実測検証する。
+- さらに各実行のペイロード起動前に、同一 transient unit 内の信頼済みラッパで当該 run の `cpu.max` / `memory.max` / `memory.swap.max` / `pids.max` と `/dev/shm` tmpfs オプションを検証し、`bwrap` 内でペイロード `exec` 直前に run 固有ノンス付きの正の開始マーカーを書き込んで専用 FD を閉じてから `exec` する。systemd 失敗・cgroup 不一致・bwrap 失敗は `command_executed=false`（`status="refused"`）、開始有無が不確定な場合は `status="unknown"` として成功扱いしない。
 - ホスト側 supervisor は stdout/stderr を上限 64 KiB で並行ドレイン・破棄し、大量出力による無制限バッファ増大を防ぐ。
-- 全 CLI 実行は単一のユーザー専有総量制御台帳（非シンボリックリンク・同一 UID・`0700`）を共有し、タイムアウト・終了時に transient unit の非活性・子孫消滅を確認してから容量を解放する。
+- 全 CLI 実行は単一のユーザー専有総量制御台帳（非シンボリックリンク・同一 UID・`0700`）を共有し、起動前に transient unit 名を記録する。台帳 JSON の破損・ロック異常は fail-closed で拒否し、終了済み PID の回収も PID 単独ではなく名前付き unit と cgroup の非活性確認（マネージャ無応答・`unknown` は回収しない）を必須とする。終了・cgroup 消滅が確認できない場合は枠を解放せず `cleanup_status="unconfirmed_stop"` として実行状態・記録状態と分離して報告する（ユーザー単位 CLI 範囲の制御であり、共有デーモン/システム全体マネージャは変更しない）。
 - オーバーヘッド計測は `run_sandbox` の外側の実壁時計（記録書き込み完了を含む完全コスト）で測定し、cold（個別値）と warm（中央値・p95）を分離報告する。
 
 ### 4.2 資源上限と同時実行総量制御
@@ -93,15 +94,16 @@ MathKB JSONL 出力、読み取り専用モック MCP、Research Hub マニフ�
 | `standard` | 4 CPU（`400%`） | 8192 MiB | 128 | 1800 秒（30 分） | 1024 MiB | 16384 |
 | 単一実行上限 | 4 CPU | 8192 MiB | 256 | 1800 秒 | 1024 MiB | 32768 |
 
-- 同時実行総量制御（`flock` 台帳 + 生存 PID 検証）: 最大同時実行 4、合計 CPU 6.0、合計 RAM 10240 MiB、合計 Scratch 2048 MiB。超過時はペイロード起動前に拒否する。
-- 全上限は exec 前の新規 transient cgroup v2（`CPUQuota`, `MemoryMax`, `MemorySwapMax=0`, `TasksMax`, `RuntimeMaxSec`, `TemporaryFileSystem=/tmp:size=...,nr_inodes=...`, `KillMode=control-group`, `OOMPolicy=kill`, `SendSIGKILL=yes`）で子孫プロセス全体へカーネル強制する。
+- 同時実行総量制御（`flock` 台帳 + 名前付き unit / cgroup 非活性確認）: 最大同時実行 4、合計 CPU 6.0、合計 RAM 10240 MiB、合計 Scratch 2048 MiB。超過・破損台帳・ロック異常時はペイロード起動前に拒否する。
+- 全上限は exec 前の新規 transient cgroup v2（`CPUQuota`, `MemoryMax`, `MemorySwapMax=0`, `TasksMax`, `RuntimeMaxSec`, `TemporaryFileSystem=/dev/shm:size=...,nr_inodes=...`, `KillMode=control-group`, `OOMPolicy=kill`, `SendSIGKILL=yes`）で子孫プロセス全体へカーネル強制し、実行前ラッパで当該 unit の cgroup 実ファイルと `/dev/shm` tmpfs 設定を照合する。
 - 隔離バックエンドまたはいずれかの境界・上限が利用不可の場合は**起動前に安全拒否（fail-closed）**し、素の `subprocess` へフォールバックしない。
-- タイムアウトまたは親リーダー終了時に cgroup 全体（全子孫プロセス）を停止・回収する。
+- タイムアウトまたは親リーダー終了時に cgroup 全体（全子孫プロセス）を停止・回収し、停止・cgroup 消滅が確認できた場合にのみ総量台帳の枠を解放する（未確認時は枠を保持して再利用を防ぐ）。
 
 ### 4.3 独立ベストエフォート記録と deny-by-default 秘匿
 
-- 記録項目: `sandbox_id`, `run_mode="sandbox"`, `started_utc`, `finished_utc`, `elapsed_ms`, 秘匿済みコマンド表現（`executable_basename` と `argc` のみ。生の引数文字列・cmdline・標準出力/エラー本文はメタデータへ永続化しない）, 任意 Git 状態（上限時間付き、不能時は `unknown`/`missing`）, `status`, `returncode`, `timed_out`, 制限値, 境界内 `results_path`。
-- 記録・保存失敗は警告として分離し、実行成功を失敗と誤認せず、セキュリティ境界も迂回しない。`unknown` 状態は成功とみなさない。
+- `scripts/sandbox_run.py run` は `--no-record` 未指定時、既定のユーザー専有記録ディレクトリ（`/tmp/ai-research-sandbox-records-<uid>`, 非シンボリックリンク・`0700`）または `--record-dir` へベストエフォート最小メタデータを記録する（`--no-record` で記録無効化との比較対照を保持する）。
+- 記録項目: `sandbox_id`, `run_mode="sandbox"`, `unit_name`, `started_utc`, `finished_utc`, `elapsed_ms`, 秘匿済みコマンド表現（`executable_basename` と `argc` のみ。生の引数文字列・cmdline・標準出力/エラー本文はメタデータへ永続化しない）, 任意 Git 状態（上限時間付き、不能時は `unknown`/`missing`）, `status`, `cleanup_status`, `cleanup_error`, `returncode`, `timed_out`, 制限値, 境界内 `results_path`。
+- 記録・保存失敗は警告として分離し、実行成功を失敗と誤認せず、セキュリティ境界も迂回しない。一方で unit 停止未確認（`cleanup_status != "confirmed_inactive"`）や `unknown` 状態は成功（`ok=true`）とみなさない。
 
 ### 4.4 記録 ON/OFF オーバーヘッド計測
 

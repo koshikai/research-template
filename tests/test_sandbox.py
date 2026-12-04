@@ -14,13 +14,17 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
 
 import pytest
 
+import ai_research_template.sandbox as sbx_mod
 from ai_research_template.sandbox import (
+    ALLOWED_RW_MOUNTPOINTS,
+    EXCLUDED_DEVICE_PATHS,
     MAX_OUTPUT_CAPTURE_BYTES,
     SandboxAdmissionLedger,
     SandboxAggregateCeilings,
@@ -28,7 +32,11 @@ from ai_research_template.sandbox import (
     SandboxInputMount,
     SandboxLimits,
     SandboxRefusalError,
+    _classify_execution_outcome,
+    _ExecutionOutcome,
+    default_record_dir,
     inspect_unit_state,
+    is_unit_confirmed_inactive,
     measure_sandbox_overhead,
     probe_sandbox_backend,
     redact_command,
@@ -397,10 +405,17 @@ def test_descendant_cleanup_verified_via_named_unit_and_bounded_output_drain(
     )
     assert not res_to.ok
     assert res_to.timed_out
+    assert res_to.command_executed
     assert res_to.status == "timed_out"
+    assert res_to.cleanup_status == "confirmed_inactive"
+    assert res_to.cleanup_error is None
     assert res_to.unit_name is not None
     state_to = inspect_unit_state(BACKEND_STATUS.systemctl_path, res_to.unit_name)
     assert state_to.get("ActiveState") in {"inactive", "failed"}
+    inactive_to, _ = is_unit_confirmed_inactive(
+        BACKEND_STATUS.systemctl_path, res_to.unit_name
+    )
+    assert inactive_to is True
 
     # 2. Normal leader exit kills lingering background descendant; verify unit empty
     res_exit = run_sandbox(
@@ -414,6 +429,8 @@ def test_descendant_cleanup_verified_via_named_unit_and_bounded_output_drain(
         admission_dir=tmp_path / "adm",
     )
     assert res_exit.ok
+    assert res_exit.command_executed
+    assert res_exit.cleanup_status == "confirmed_inactive"
     assert res_exit.unit_name is not None
     state_exit = inspect_unit_state(BACKEND_STATUS.systemctl_path, res_exit.unit_name)
     assert state_exit.get("ActiveState") in {"inactive", "failed"}
@@ -557,3 +574,402 @@ def test_record_redaction_storage_failure_isolation_and_end_to_end_overhead(
     assert overhead.warm_record_off_median_ms is not None
     assert overhead.warm_record_on_median_ms is not None
     assert overhead.median_overhead_ms is not None
+
+
+# ---------------------------------------------------------------------------
+# Regression & fault-injection tests (disk containment, ledger, start marker)
+# ---------------------------------------------------------------------------
+
+
+def test_admission_ledger_malformed_lock_stale_pid_and_unconfirmed_cleanup(  # noqa: PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ceilings = SandboxAggregateCeilings(
+        max_concurrent_runs=1,
+        max_cpu_cores=2.0,
+        max_memory_mib=512,
+        max_scratch_mib=64,
+    )
+
+    # 1. Malformed JSON / non-object / malformed entry refuse fail-closed
+    for bad_idx, bad_payload in enumerate(
+        (
+            "{not valid json",
+            "[]",
+            json.dumps({"s1": {"supervisor_pid": "bad", "cpu_cores": 1}}),
+        )
+    ):
+        adm = tmp_path / f"adm_bad_{bad_idx}"
+        adm.mkdir()
+        (adm / "active_runs.json").write_text(bad_payload, encoding="utf-8")
+        ledger = SandboxAdmissionLedger(adm, ceilings=ceilings)
+        admitted, err = ledger.acquire("run-1", _fast_limits(), unit_name="u1.service")
+        assert not admitted
+        assert err is not None and "fail-closed" in err
+
+    # 2. Symlink lock file refuses fail-closed without unhandled OSError
+    adm_sym = tmp_path / "adm_sym"
+    adm_sym.mkdir()
+    target_f = tmp_path / "sym_target"
+    target_f.write_text("x", encoding="utf-8")
+    os.symlink(target_f, adm_sym / ".sandbox-admission.lock")
+    ledger_sym = SandboxAdmissionLedger(adm_sym, ceilings=ceilings)
+    admitted_sym, err_sym = ledger_sym.acquire(
+        "run-sym", _fast_limits(), unit_name="u-sym.service"
+    )
+    assert not admitted_sym
+    assert err_sym is not None and "fail-closed" in err_sym
+
+    # 3. Stale PID is NOT pruned when unit is active/unknown/manager-unresponsive
+    adm_stale = tmp_path / "adm_stale"
+    adm_stale.mkdir()
+    stale_entry = {
+        "stale-1": {
+            "supervisor_pid": 99999999,
+            "unit_name": "ai-research-stale-1.service",
+            "cleanup_status": "active",
+            "cpu_cores": 1.0,
+            "memory_mib": 128,
+            "scratch_mib": 16,
+            "started_utc": "2026-12-04T00:00:00+00:00",
+        }
+    }
+    (adm_stale / "active_runs.json").write_text(
+        json.dumps(stale_entry), encoding="utf-8"
+    )
+    ledger_unknown = SandboxAdmissionLedger(
+        adm_stale,
+        ceilings=ceilings,
+        unit_inactive_checker=lambda _sc, _u: (False, "manager unreachable"),
+    )
+    admitted_u, err_u = ledger_unknown.acquire(
+        "run-new", _fast_limits(), unit_name="ai-research-run-new.service"
+    )
+    assert not admitted_u
+    assert err_u is not None and "Aggregate" in err_u
+
+    # Stale PID WITHOUT unit_name also fails closed (cannot verify named unit)
+    adm_nounit = tmp_path / "adm_nounit"
+    adm_nounit.mkdir()
+    (adm_nounit / "active_runs.json").write_text(
+        json.dumps(
+            {
+                "stale-no-unit": {
+                    "supervisor_pid": 99999999,
+                    "unit_name": None,
+                    "cleanup_status": "active",
+                    "cpu_cores": 1.0,
+                    "memory_mib": 128,
+                    "scratch_mib": 16,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ledger_nu = SandboxAdmissionLedger(
+        adm_nounit,
+        ceilings=ceilings,
+        unit_inactive_checker=lambda _sc, _u: (True, None),
+    )
+    admitted_nu, _ = ledger_nu.acquire(
+        "run-nu", _fast_limits(), unit_name="ai-research-run-nu.service"
+    )
+    assert not admitted_nu
+
+    # Once named unit IS confirmed inactive, stale entry is pruned and new slot admitted
+    ledger_confirmed = SandboxAdmissionLedger(
+        adm_stale,
+        ceilings=ceilings,
+        unit_inactive_checker=lambda _sc, u: (
+            u == "ai-research-stale-1.service",
+            None,
+        ),
+    )
+    admitted_ok, err_ok = ledger_confirmed.acquire(
+        "run-new", _fast_limits(), unit_name="ai-research-run-new.service"
+    )
+    assert admitted_ok and err_ok is None
+    persisted = json.loads((adm_stale / "active_runs.json").read_text(encoding="utf-8"))
+    assert "stale-1" not in persisted
+    assert persisted["run-new"]["unit_name"] == "ai-research-run-new.service"
+    released, rel_err = ledger_confirmed.release("run-new")
+    assert released and rel_err is None
+
+    # 4. Fault-injected unconfirmed stop keeps reservation & separates cleanup status
+    adm_unconf = tmp_path / "adm_unconf"
+    fake_backend = sbx_mod.SandboxBackendStatus(
+        available=True,
+        bwrap_path="/usr/bin/bwrap",
+        systemd_run_path="/usr/bin/systemd-run",
+        systemctl_path="/usr/bin/systemctl",
+        cgroup_v2=True,
+        systemd_user_ready=True,
+        live_verified=True,
+        reasons=[],
+    )
+    monkeypatch.setattr(
+        sbx_mod, "probe_sandbox_backend", lambda *_a, **_kw: fake_backend
+    )
+    monkeypatch.setattr(
+        sbx_mod,
+        "_execute_systemd_bwrap",
+        lambda *_a, **_kw: _ExecutionOutcome(
+            status="completed",
+            returncode=0,
+            timed_out=False,
+            command_executed=True,
+            stdout="hi\n",
+            stderr="",
+            stdout_truncated=False,
+            stderr_truncated=False,
+            refusal_reason=None,
+            unit_launched=True,
+            cleanup_confirmed=False,
+            cleanup_error="simulated cgroup still populated",
+        ),
+    )
+    monkeypatch.setattr(
+        sbx_mod,
+        "is_unit_confirmed_inactive",
+        lambda *_a, **_kw: (False, "simulated still active"),
+    )
+
+    res_unconf = run_sandbox(
+        ["/usr/bin/true"],
+        limits=_fast_limits(),
+        record_enabled=True,
+        record_dir=tmp_path / "rec_unconf",
+        admission_dir=adm_unconf,
+        aggregate_ceilings=ceilings,
+    )
+    assert res_unconf.command_executed is True
+    assert res_unconf.status == "completed"
+    assert res_unconf.cleanup_status == "unconfirmed_stop"
+    assert res_unconf.cleanup_error == "simulated cgroup still populated"
+    assert res_unconf.record_written is True
+    assert res_unconf.ok is False
+
+    # Reservation was kept -> next run MUST be refused (no budget reuse!)
+    res_blocked = run_sandbox(
+        ["/usr/bin/true"],
+        limits=_fast_limits(),
+        record_enabled=False,
+        admission_dir=adm_unconf,
+        aggregate_ceilings=ceilings,
+    )
+    assert res_blocked.status == "refused"
+    assert not res_blocked.command_executed
+    assert "Aggregate" in (res_blocked.refusal_reason or "")
+
+
+def test_positive_start_marker_classification_edge_cases() -> None:
+    nonce = "deadbeef1234"
+
+    # Cgroup mismatch before bwrap -> refused, command_executed=False
+    st, ex, rsn = _classify_execution_outcome(
+        marker_lines=[f"CGROUP_FAIL:{nonce}:memory_max=max_expected=134217728"],
+        marker_err=None,
+        start_nonce=nonce,
+        returncode=97,
+        timed_out=False,
+        stderr="",
+    )
+    assert st == "refused" and ex is False and rsn is not None and "memory_max" in rsn
+
+    # Systemd failed before wrapper ran (empty marker, rc=1) -> refused, not executed
+    st2, ex2, rsn2 = _classify_execution_outcome(
+        marker_lines=[],
+        marker_err=None,
+        start_nonce=nonce,
+        returncode=1,
+        timed_out=False,
+        stderr="Failed to start transient service unit: Access denied",
+    )
+    assert st2 == "refused" and ex2 is False and rsn2 is not None
+
+    # Empty marker with rc=0 -> uncertain -> unknown, command_executed=False
+    st3, ex3, _ = _classify_execution_outcome(
+        marker_lines=[],
+        marker_err=None,
+        start_nonce=nonce,
+        returncode=0,
+        timed_out=False,
+        stderr="",
+    )
+    assert st3 == "unknown" and ex3 is False
+
+    # CGROUP_OK without STARTED -> bwrap setup failed -> refused, command_executed=False
+    st4, ex4, _ = _classify_execution_outcome(
+        marker_lines=[f"CGROUP_OK:{nonce}"],
+        marker_err=None,
+        start_nonce=nonce,
+        returncode=1,
+        timed_out=False,
+        stderr="bwrap: Can't bind mount ...",
+    )
+    assert st4 == "refused" and ex4 is False
+
+    # STARTED present even if payload emits 'bwrap:' to stderr -> failed, executed=True
+    st5, ex5, rsn5 = _classify_execution_outcome(
+        marker_lines=[f"CGROUP_OK:{nonce}", f"STARTED:{nonce}"],
+        marker_err=None,
+        start_nonce=nonce,
+        returncode=3,
+        timed_out=False,
+        stderr="bwrap: payload printed this",
+    )
+    assert st5 == "failed" and ex5 is True and rsn5 is None
+
+
+@requires_kernel_sandbox
+def test_minimal_dev_bounded_dev_shm_proc_and_no_extra_rw_namespace(
+    tmp_path: Path,
+) -> None:
+    # 8 MiB scratch (8388608 bytes): verify /dev is RO, /dev/shm shares exact 8 MiB
+    # bounded tmpfs with /work and /tmp, no extra rw mounts exist, FD 3 is closed,
+    # and payload printing 'bwrap:' is not misclassified as setup failure.
+    excluded_repr = repr(list(EXCLUDED_DEVICE_PATHS))
+    check_script = (
+        "import json, os, pathlib, stat\n"
+        "sizes = {}\n"
+        "inodes = {}\n"
+        "devs = set()\n"
+        "inos = set()\n"
+        "for p in ('/work', '/tmp', '/dev/shm'):\n"
+        "    sv = os.statvfs(p)\n"
+        "    sizes[p] = sv.f_blocks * sv.f_frsize\n"
+        "    inodes[p] = sv.f_files\n"
+        "    sb = os.stat(p)\n"
+        "    devs.add(sb.st_dev)\n"
+        "    inos.add(sb.st_ino)\n"
+        "blocked = {}\n"
+        "ro_paths = (\n"
+        "    '/dev/syn_1b', '/ro_1b', '/proc/syn_1b', '/proc/sys/kernel/hostname'\n"
+        ")\n"
+        "for p in ro_paths:\n"
+        "    try:\n"
+        "        with open(p, 'wb') as f:\n"
+        "            f.write(b'x')\n"
+        "        blocked[p] = False\n"
+        "    except OSError:\n"
+        "        blocked[p] = True\n"
+        "with open('/dev/shm/one_byte.txt', 'wb') as f:\n"
+        "    f.write(b'Z')\n"
+        "same_file = (\n"
+        "    pathlib.Path('/work/one_byte.txt').read_bytes() == b'Z'\n"
+        "    and pathlib.Path('/tmp/one_byte.txt').read_bytes() == b'Z'\n"
+        ")\n"
+        "os.unlink('/dev/shm/one_byte.txt')\n"
+        "dev_chr = {\n"
+        "    d: stat.S_ISCHR(os.lstat(d).st_mode)\n"
+        "    for d in ('/dev/null', '/dev/zero', '/dev/urandom')\n"
+        "}\n"
+        f"excluded_present = [\n"
+        f"    p for p in {excluded_repr} if pathlib.Path(p).exists()\n"
+        "]\n"
+        "rw_mounts = []\n"
+        "for ln in pathlib.Path('/proc/self/mountinfo').read_text().splitlines():\n"
+        "    parts = ln.split()\n"
+        "    if len(parts) >= 6 and 'rw' in parts[5].split(','):\n"
+        "        rw_mounts.append(parts[4])\n"
+        "fd3_closed = False\n"
+        "try:\n"
+        "    os.write(3, b'x')\n"
+        "except OSError:\n"
+        "    fd3_closed = True\n"
+        "print(json.dumps({\n"
+        "    'sizes': sizes,\n"
+        "    'inodes': inodes,\n"
+        "    'single_fs': len(devs) == 1 and len(inos) == 1,\n"
+        "    'blocked': blocked,\n"
+        "    'same_file': same_file,\n"
+        "    'dev_chr': dev_chr,\n"
+        "    'excluded_present': excluded_present,\n"
+        "    'rw_mounts': rw_mounts,\n"
+        "    'fd3_closed': fd3_closed,\n"
+        "}))\n"
+    )
+    res = run_sandbox(
+        ["/usr/bin/python3", "-c", check_script],
+        limits=_fast_limits(scratch_mib=8, scratch_inodes=256),
+        record_enabled=False,
+        admission_dir=tmp_path / "adm",
+    )
+    assert res.ok, f"stderr={res.stderr} refusal={res.refusal_reason}"
+    assert res.command_executed is True
+    assert res.cleanup_status == "confirmed_inactive"
+    data = json.loads(res.stdout)
+    assert data["single_fs"] is True
+    for p in ("/work", "/tmp", "/dev/shm"):
+        assert data["sizes"][p] == 8 * 1024 * 1024
+        assert data["inodes"][p] == 256
+    assert all(data["blocked"].values())
+    assert data["same_file"] is True
+    assert all(data["dev_chr"].values())
+    assert data["excluded_present"] == []
+    assert set(data["rw_mounts"]).issubset(ALLOWED_RW_MOUNTPOINTS)
+    assert data["fd3_closed"] is True
+
+    # Payload emitting 'bwrap:' to stderr + non-zero exit is NOT misclassified
+    res_bwrap_msg = run_sandbox(
+        [
+            "/usr/bin/python3",
+            "-c",
+            "import sys; sys.stderr.write('bwrap: user stderr\\n'); sys.exit(3)",
+        ],
+        limits=_fast_limits(),
+        record_enabled=False,
+        admission_dir=tmp_path / "adm",
+    )
+    assert not res_bwrap_msg.ok
+    assert res_bwrap_msg.command_executed is True
+    assert res_bwrap_msg.status == "failed"
+    assert res_bwrap_msg.returncode == 3
+    assert res_bwrap_msg.cleanup_status == "confirmed_inactive"
+
+    # CLI default best-effort recording writes to default_record_dir() by default
+    cli_script = Path(__file__).resolve().parents[1] / "scripts" / "sandbox_run.py"
+    proc_def = subprocess.run(
+        [
+            sys.executable,
+            str(cli_script),
+            "run",
+            "--profile",
+            "quick",
+            "--json",
+            "--",
+            "/usr/bin/true",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_def.returncode == 0, proc_def.stderr
+    out_def = json.loads(proc_def.stdout)
+    assert out_def["ok"] is True
+    assert out_def["cleanup_status"] == "confirmed_inactive"
+    assert out_def["results_path"] is not None
+    written_default = default_record_dir() / out_def["results_path"]
+    assert written_default.is_file()
+    written_default.unlink(missing_ok=True)
+
+    proc_off = subprocess.run(
+        [
+            sys.executable,
+            str(cli_script),
+            "run",
+            "--profile",
+            "quick",
+            "--no-record",
+            "--json",
+            "--",
+            "/usr/bin/true",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_off.returncode == 0, proc_off.stderr
+    out_off = json.loads(proc_off.stdout)
+    assert out_off["ok"] is True
+    assert out_off["results_path"] is None

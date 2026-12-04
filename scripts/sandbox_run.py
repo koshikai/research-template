@@ -11,6 +11,7 @@ from ai_research_template.sandbox import (
     SANDBOX_PROFILES,
     SandboxInputMount,
     SandboxLimits,
+    default_record_dir,
     measure_sandbox_overhead,
     probe_sandbox_backend,
     run_sandbox,
@@ -82,12 +83,18 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 2
 
     limits = _build_limits(args)
+    record_enabled = not args.no_record
+    effective_record_dir = (
+        args.record_dir
+        if args.record_dir is not None
+        else (default_record_dir() if record_enabled else None)
+    )
     result = run_sandbox(
         argv,
         limits=limits,
         inputs=mounts,
-        record_enabled=not args.no_record,
-        record_dir=args.record_dir,
+        record_enabled=record_enabled,
+        record_dir=effective_record_dir,
         repo_dir=args.repo_dir,
     )
     if args.as_json:
@@ -99,6 +106,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             sys.stderr.write(result.stderr)
         if result.refusal_reason:
             print(f"REFUSED: {result.refusal_reason}", file=sys.stderr)
+        if result.cleanup_error:
+            print(f"CLEANUP_ERROR: {result.cleanup_error}", file=sys.stderr)
         if result.record_warning:
             print(f"WARN: {result.record_warning}", file=sys.stderr)
 
