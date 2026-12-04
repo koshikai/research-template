@@ -29,7 +29,7 @@
 ## 4. P1: 合成可能プロファイルと実測検証
 
 - [x] `python-uv`, `rust-cargo`, `docs-only`, `python-rust-ffi`, `lean4-lake` をサポートし、競合・既存先上書き・パス脱出・空ディレクトリ生成を拒否し、失敗時に既存ターゲットを汚さない。
-- [x] 生成した `python-uv` で `pytest` が通り、`docs-only` で Python/Rust/Lean なしで検証が通る。
+- [x] 生成した `python-uv` で実測 `.python-version`（`3.13.9`）と実 `uv lock --offline`（SHA-256 記録、偽ロックなし）を生成し、生成先の独立環境で `uv sync --locked --offline`・`ruff`・`ty`・`pytest` がすべて通り、`docs-only` で Python/Rust/Lean なしで検証が通る。
 - [x] 生成した `rust-cargo`（および `python-rust-ffi` の Rust 部分）で `rustc`/`cargo 1.100.0` による実 `Cargo.lock` 生成・`cargo test --locked`・ビルドメタデータ確認・Python 参照実装との結果同値テストが実際に通る。
 - [ ] `pending`: `maturin` を用いた PyO3 FFI wheel 実ビルドおよびスモーク実行（ローカル環境に `maturin` 未導入のため `ffi/profile-status.json` に `pending` を明示）。
 - [ ] `pending`: Lean 4 / `lake` / `mathlib` による形式証明の実検証（ローカル環境に `lean`/`lake`/`elan` 未導入のため `lean/toolchain-status.json` に `unverified_template` を明示。偽のロック・検証済み表記なし）。

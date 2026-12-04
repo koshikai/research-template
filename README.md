@@ -41,7 +41,7 @@ uv run --locked python scripts/validate_docs.py \
 ### 3. 合成可能プロファイルによる新規プロジェクト生成
 
 ```bash
-# Pure Python/uv
+# Pure Python/uv（実測 .python-version + 実 uv.lock 生成 + 独立 uv sync --locked 検証）
 uv run --locked python scripts/scaffold_project.py /tmp/demo_py demo_py --profile python-uv
 
 # Pure Rust/Cargo（実 Cargo.lock 生成 + cargo test --locked + 参照同値比較）

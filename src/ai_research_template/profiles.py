@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -149,9 +150,26 @@ def _write_text(base: Path, rel_path: str, content: str) -> None:
     target.write_text(content, encoding="utf-8")
 
 
-def _emit_python_uv(stage: Path, pkg: str) -> None:
+def _detect_python_pin() -> str:
+    ver = platform.python_version()
+    return ver if ver.startswith("3.13.") else "3.13"
+
+
+def _clean_uv_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("VIRTUAL_ENV", None)
+    return env
+
+
+def _emit_python_uv(
+    stage: Path,
+    pkg: str,
+    *,
+    toolchains: dict[str, Any],
+) -> dict[str, Any]:
     kebab = pkg.replace("_", "-")
-    _write_text(stage, ".python-version", "3.13\n")
+    py_pin = _detect_python_pin()
+    _write_text(stage, ".python-version", f"{py_pin}\n")
     _write_text(
         stage,
         "pyproject.toml",
@@ -176,6 +194,20 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/{pkg}"]
+
+[tool.uv]
+managed = true
+package = true
+
+[tool.ruff]
+line-length = 88
+target-version = "py313"
+
+[tool.ty.environment]
+python-version = "3.13"
+
+[tool.ty.src]
+include = ["src", "tests"]
 """,
     )
     _write_text(stage, f"src/{pkg}/__init__.py", f'"""{pkg} research package."""\n')
@@ -226,6 +258,37 @@ def test_shift_invert_n3() -> None:
     assert res["hamming_sum"] == 12
 """,
     )
+
+    uv_bin = toolchains["uv"]["path"]
+    if uv_bin is None:
+        return {
+            "lock_status": "pending",
+            "python_version_pin": py_pin,
+            "reason": "uv unavailable; no fake uv.lock emitted",
+        }
+
+    lock_file = stage / "uv.lock"
+    proc = subprocess.run(
+        [uv_bin, "lock", "--offline"],
+        cwd=stage,
+        env=_clean_uv_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and lock_file.is_file():
+        return {
+            "lock_status": "generated_real_lock",
+            "lock_sha256": sha256(lock_file.read_bytes()).hexdigest(),
+            "python_version_pin": py_pin,
+            "uv_version": toolchains["uv"]["version"],
+        }
+    lock_file.unlink(missing_ok=True)
+    return {
+        "lock_status": "pending",
+        "python_version_pin": py_pin,
+        "reason": proc.stderr.strip() or "uv lock --offline failed",
+    }
 
 
 def _emit_rust_cargo(
@@ -598,11 +661,14 @@ def generate_project(
     stage_dir = Path(
         tempfile.mkdtemp(prefix=f".scaffold-{resolved_dest.name}-", dir=stage_parent)
     )
+    python_report: dict[str, Any] | None = None
     rust_report: dict[str, Any] | None = None
     try:
         _emit_docs_core(stage_dir, project_name, normalized, rules_ref)
         if "python-uv" in normalized:
-            _emit_python_uv(stage_dir, project_name)
+            python_report = _emit_python_uv(
+                stage_dir, project_name, toolchains=toolchains
+            )
         if "rust-cargo" in normalized:
             rust_subdir = "rust" if "python-uv" in normalized else None
             rust_report = _emit_rust_cargo(
@@ -637,5 +703,9 @@ def generate_project(
         profiles=normalized,
         files=files,
         common_rules_sha256=rules_ref["sha256"],
-        toolchain_report={"detected": toolchains, "rust_lock": rust_report},
+        toolchain_report={
+            "detected": toolchains,
+            "python_lock": python_report,
+            "rust_lock": rust_report,
+        },
     )

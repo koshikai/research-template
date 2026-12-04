@@ -43,6 +43,7 @@ def main(argv: list[str] | None = None) -> int:
                 "profiles": list(result.profiles),
                 "file_count": len(result.files),
                 "common_rules_sha256": result.common_rules_sha256,
+                "python_lock": result.toolchain_report.get("python_lock"),
                 "rust_lock": result.toolchain_report.get("rust_lock"),
             },
             indent=2,

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -25,7 +27,13 @@ def _assert_no_empty_dirs(root: Path) -> None:
             assert any(path.iterdir()), f"Empty directory found: {path}"
 
 
-def test_python_uv_profile_generates_and_runs_tests(tmp_path: Path) -> None:
+def test_python_uv_profile_generates_real_lock_and_runs_isolated_uv_checks(
+    tmp_path: Path,
+) -> None:
+    uv_bin = shutil.which("uv")
+    if uv_bin is None:
+        pytest.skip("uv not available on PATH")
+
     dest = tmp_path / "py_study"
     result = generate_project(dest, "py_study", ["python-uv"], allow_root=tmp_path)
     assert result.profiles == ("python-uv",)
@@ -37,16 +45,62 @@ def test_python_uv_profile_generates_and_runs_tests(tmp_path: Path) -> None:
     assert not (dest / "Cargo.toml").exists()
     assert not (dest / "lean").exists()
 
-    env = {"PYTHONPATH": str(dest / "src"), "PATH": "/usr/bin:/bin"}
-    proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q"],
-        cwd=dest,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    py_lock = result.toolchain_report["python_lock"]
+    assert py_lock["lock_status"] == "generated_real_lock", py_lock
+    lock_file = dest / "uv.lock"
+    assert lock_file.is_file()
+    assert py_lock["lock_sha256"] == sha256(lock_file.read_bytes()).hexdigest()
+    py_pin = (dest / ".python-version").read_text("utf-8").strip()
+    if platform.python_version().startswith("3.13."):
+        assert py_pin == platform.python_version()
+
+    clean_env = dict(os.environ)
+    clean_env.pop("VIRTUAL_ENV", None)
+    for cmd in (
+        [uv_bin, "sync", "--locked", "--offline"],
+        [
+            uv_bin,
+            "run",
+            "--locked",
+            "--offline",
+            "ruff",
+            "format",
+            "--check",
+            "src",
+            "tests",
+        ],
+        [uv_bin, "run", "--locked", "--offline", "ruff", "check", "src", "tests"],
+        [uv_bin, "run", "--locked", "--offline", "ty", "check"],
+        [uv_bin, "run", "--locked", "--offline", "pytest", "-q"],
+    ):
+        proc = subprocess.run(
+            cmd,
+            cwd=dest,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{cmd}: {proc.stdout}\n{proc.stderr}"
+    assert (dest / ".venv").is_dir()
+
+
+def test_python_uv_records_pending_without_fake_lock_when_uv_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_tools = {
+        name: {"available": False, "path": None, "version": None}
+        for name in ("uv", "rustc", "cargo", "maturin", "lean", "lake", "elan")
+    }
+    monkeypatch.setattr(
+        "ai_research_template.profiles.detect_local_toolchains",
+        lambda: fake_tools,
     )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    dest = tmp_path / "py_no_uv"
+    result = generate_project(dest, "py_no_uv", ["python-uv"], allow_root=tmp_path)
+    py_lock = result.toolchain_report["python_lock"]
+    assert py_lock["lock_status"] == "pending"
+    assert not (dest / "uv.lock").exists()
 
 
 def test_docs_only_profile_has_no_code_deps_and_valid_markdown(tmp_path: Path) -> None:
