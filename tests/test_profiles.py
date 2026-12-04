@@ -47,7 +47,7 @@ def test_python_uv_profile_generates_real_lock_and_runs_isolated_uv_checks(
 
     py_lock = result.toolchain_report["python_lock"]
     if py_lock["lock_status"] != "generated_real_lock":
-        # 生成元の uv キャッシュに依存が無い環境では、ネットワークを使わず pending を返す（仕様）。
+        # 生成元の uv キャッシュに依存が無い環境では、仕様どおり pending を返す。
         assert py_lock["lock_status"] == "pending", py_lock
         assert py_lock.get("reason")
         assert not (dest / "uv.lock").exists()
