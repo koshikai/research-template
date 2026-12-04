@@ -514,7 +514,10 @@ def test_kernel_enforced_budget_exhaustion_bytes_inodes_pids_and_ram(
         admission_dir=tmp_path / "adm",
     )
     assert not res_ram.ok
-    assert res_ram.status in {"resource_exhausted", "failed"}
+    assert res_ram.status in {"unknown", "failed"}
+    if res_ram.returncode in {137, -9}:
+        assert res_ram.status == "unknown"
+        assert res_ram.refusal_reason == "sandbox_sigkill_cause_unknown"
 
 
 @requires_kernel_sandbox
@@ -712,16 +715,25 @@ def test_admission_ledger_malformed_lock_stale_pid_and_unconfirmed_cleanup(  # n
     assert rep_boot.ok and rep_boot.reclaimed_count == 1 and rep_boot.kept_count == 0
     assert rep_boot.entries[0].action == "reclaimed_different_boot"
 
-    # Same-boot launched slot: bare LoadState=not-found is NOT proof; LoadState=loaded
-    # + ActiveState=failed IS positive proof
+    # Same-boot submitting slot: bare LoadState=not-found without ack is NOT proof;
+    # previously acknowledged slot with saved trusted cgroup IS reclaimable even if
+    # systemd GC unloaded its unit (once the exact cgroup is absent/empty).
+    fake_cg_root = tmp_path / "fake_cgroup_root"
+    fake_cg_root.mkdir()
+    unit_sub = "ai-research-same-boot-submitting.service"
+    unit_ack = "ai-research-same-boot-ack.service"
+    cg_ack = f"/user.slice/user-1000.slice/app.slice/{unit_ack}"
+
     (adm_reclaim / "active_runs.json").write_text(
         json.dumps(
             {
-                "same-boot-launched": {
+                "same-boot-submitting": {
                     "supervisor_pid": 99999997,
                     "boot_id": cur_boot,
-                    "unit_name": "ai-research-same-boot-launched.service",
-                    "launch_state": "launched",
+                    "unit_name": unit_sub,
+                    "launch_state": "submitting",
+                    "manager_acknowledged": False,
+                    "cgroup_path": None,
                     "cleanup_status": "unconfirmed_stop",
                     "cpu_cores": 1.0,
                     "memory_mib": 128,
@@ -746,44 +758,103 @@ def test_admission_ledger_malformed_lock_stale_pid_and_unconfirmed_cleanup(  # n
         admission_dir=adm_reclaim,
         systemctl_path="/usr/bin/systemctl",
         current_boot_id=cur_boot,
+        cgroup_root=fake_cg_root,
     )
     assert rep_bare.ok and rep_bare.reclaimed_count == 0 and rep_bare.kept_count == 1
-    assert rep_bare.entries[0].action == "kept_no_positive_stop_evidence_same_boot"
+    assert rep_bare.entries[0].action == "kept_unconfirmed_submission_same_boot"
 
-    monkeypatch.setattr(
-        sbx_mod,
-        "inspect_unit_state",
-        lambda *_a, **_kw: {
-            "LoadState": "loaded",
-            "ActiveState": "failed",
-            "SubState": "failed",
-            "TasksCurrent": "[not set]",
-            "ControlGroup": "",
-        },
+    # Empty ControlGroup + no expected_cgroup MUST NOT produce false StopEvidence
+    ev_empty_cg = sbx_mod.verify_unit_stop_evidence(
+        "/usr/bin/systemctl", unit_sub, cgroup_root=fake_cg_root
     )
-    monkeypatch.setattr(sbx_mod, "_reset_failed_unit_best_effort", lambda *_a: None)
-    rep_pos = reclaim_sandbox_slots(
+    assert ev_empty_cg.verified_inactive is False
+    assert ev_empty_cg.cgroup_verified is False
+
+    # Previously acknowledged slot with saved exact cgroup: still populated -> KEPT;
+    # once cgroup disappears even with LoadState=not-found (GC unloaded) -> RECLAIMED
+    cg_dir_ack = fake_cg_root / cg_ack.lstrip("/")
+    cg_dir_ack.mkdir(parents=True)
+    (cg_dir_ack / "cgroup.procs").write_text("12345\n", encoding="utf-8")
+    (cg_dir_ack / "cgroup.events").write_text("populated 1\n", encoding="utf-8")
+    (adm_reclaim / "active_runs.json").write_text(
+        json.dumps(
+            {
+                "same-boot-ack": {
+                    "supervisor_pid": 99999996,
+                    "boot_id": cur_boot,
+                    "unit_name": unit_ack,
+                    "launch_state": "acknowledged",
+                    "manager_acknowledged": True,
+                    "cgroup_path": cg_ack,
+                    "cleanup_status": "supervisor_error",
+                    "cpu_cores": 1.0,
+                    "memory_mib": 128,
+                    "scratch_mib": 16,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_pop = reclaim_sandbox_slots(
         admission_dir=adm_reclaim,
         systemctl_path="/usr/bin/systemctl",
         current_boot_id=cur_boot,
+        cgroup_root=fake_cg_root,
     )
-    assert rep_pos.ok and rep_pos.reclaimed_count == 1 and rep_pos.kept_count == 0
-    assert rep_pos.entries[0].action == "reclaimed_verified_stop"
+    assert rep_pop.ok and rep_pop.reclaimed_count == 0 and rep_pop.kept_count == 1
+    assert rep_pop.entries[0].action == "kept_no_positive_stop_evidence_same_boot"
 
-    # Separated release_after_verified_stop rejects missing/bad evidence;
-    # abort_pre_launch rejects launched entries
+    # Remove populated cgroup (unit already GC'd: LoadState=not-found) -> reclaimable!
+    (cg_dir_ack / "cgroup.procs").unlink()
+    (cg_dir_ack / "cgroup.events").unlink()
+    cg_dir_ack.rmdir()
+    monkeypatch.setattr(sbx_mod, "_reset_failed_unit_best_effort", lambda *_a: None)
+    rep_gc = reclaim_sandbox_slots(
+        admission_dir=adm_reclaim,
+        systemctl_path="/usr/bin/systemctl",
+        current_boot_id=cur_boot,
+        cgroup_root=fake_cg_root,
+    )
+    assert rep_gc.ok and rep_gc.reclaimed_count == 1 and rep_gc.kept_count == 0
+    assert rep_gc.entries[0].action == "reclaimed_verified_stop"
+
+    # Separated release_after_verified_stop rejects unacknowledged/bad/missing cgroup;
+    # abort_pre_launch rejects submitting entries
     adm_sep = tmp_path / "adm_sep"
     ledger_sep = SandboxAdmissionLedger(adm_sep, ceilings=ceilings)
     ok_s, _ = ledger_sep.acquire(
         "s-sep", _fast_limits(), unit_name="ai-research-s-sep.service"
     )
     assert ok_s
-    ok_ml, _ = ledger_sep.mark_launched("s-sep")
-    assert ok_ml
+    ok_ms, _ = ledger_sep.mark_submitting("s-sep")
+    assert ok_ms
     ok_ab, _ = ledger_sep.abort_pre_launch("s-sep")
     assert not ok_ab
     ok_rel_bad, _ = ledger_sep.release_after_verified_stop("s-sep", evidence=None)
     assert not ok_rel_bad
+    cg_sep = "/user.slice/user-1000.slice/app.slice/ai-research-s-sep.service"
+    # Rejects release before record_launch_acknowledged even with valid StopEvidence
+    valid_ev_sep = StopEvidence(
+        unit_name="ai-research-s-sep.service",
+        verified_inactive=True,
+        load_state="loaded",
+        active_state="inactive",
+        sub_state="dead",
+        tasks_current="0",
+        cgroup_path=cg_sep,
+        cgroup_verified=True,
+        checked_utc="2026-12-04T00:00:00+00:00",
+        boot_id=cur_boot,
+    )
+    ok_rel_unack, _ = ledger_sep.release_after_verified_stop(
+        "s-sep", evidence=valid_ev_sep
+    )
+    assert not ok_rel_unack
+    ok_ack, _ = ledger_sep.record_launch_acknowledged("s-sep", cgroup_path=cg_sep)
+    assert ok_ack
+    # Rejects abort_unsubmitted after acknowledgement
+    ok_ab_unsub, _ = ledger_sep.abort_unsubmitted("s-sep")
+    assert not ok_ab_unsub
     bad_ev = StopEvidence(
         unit_name="ai-research-wrong.service",
         verified_inactive=True,
@@ -798,6 +869,11 @@ def test_admission_ledger_malformed_lock_stale_pid_and_unconfirmed_cleanup(  # n
     )
     ok_rel_mis, _ = ledger_sep.release_after_verified_stop("s-sep", evidence=bad_ev)
     assert not ok_rel_mis
+    # Valid exact-cgroup StopEvidence after acknowledgement succeeds
+    ok_rel_good, err_rel_good = ledger_sep.release_after_verified_stop(
+        "s-sep", evidence=valid_ev_sep
+    )
+    assert ok_rel_good and err_rel_good is None
 
     # Record directory cap preserves existing files without deleting them
     capped_dir = tmp_path / "capped_records"
@@ -941,7 +1017,7 @@ def test_positive_start_marker_classification_edge_cases() -> None:
         and rsn_m == "sandbox_per_run_mount_containment_validation_failed"
     )
 
-    # Systemd failed before wrapper ran (empty marker, rc=1) -> fixed reason, no stderr
+    # Empty marker with rc=1 -> ambiguous execution -> unknown, command_executed=False
     st2, ex2, rsn2 = _classify_execution_outcome(
         marker_lines=[],
         marker_err=None,
@@ -951,14 +1027,14 @@ def test_positive_start_marker_classification_edge_cases() -> None:
         stderr="SECRET_SYSTEMD_STDERR_XYZ",
     )
     assert (
-        st2 == "refused"
+        st2 == "unknown"
         and ex2 is False
-        and rsn2 == "sandbox_systemd_launch_failed_before_preexec"
+        and rsn2 == "sandbox_execution_ambiguous_missing_marker"
         and "SECRET_SYSTEMD" not in rsn2
     )
 
-    # Empty marker with rc=0 -> uncertain -> unknown, command_executed=False
-    st3, ex3, _ = _classify_execution_outcome(
+    # Empty marker with rc=0 -> ambiguous -> unknown, command_executed=False
+    st3, ex3, rsn3 = _classify_execution_outcome(
         marker_lines=[],
         marker_err=None,
         start_nonce=nonce,
@@ -966,7 +1042,27 @@ def test_positive_start_marker_classification_edge_cases() -> None:
         timed_out=False,
         stderr="",
     )
-    assert st3 == "unknown" and ex3 is False
+    assert (
+        st3 == "unknown"
+        and ex3 is False
+        and rsn3 == "sandbox_execution_ambiguous_missing_marker"
+    )
+
+    # SIGKILL (137 / -9) without positive OOM proof -> unknown cause, executed=True
+    for sigkill_rc in (137, -9):
+        st_k, ex_k, rsn_k = _classify_execution_outcome(
+            marker_lines=[f"CGROUP_OK:{nonce}", f"STARTED:{nonce}"],
+            marker_err=None,
+            start_nonce=nonce,
+            returncode=sigkill_rc,
+            timed_out=False,
+            stderr="",
+        )
+        assert (
+            st_k == "unknown"
+            and ex_k is True
+            and rsn_k == "sandbox_sigkill_cause_unknown"
+        )
 
     # CGROUP_OK without STARTED -> bwrap setup failed -> refused, command_executed=False
     st4, ex4, _ = _classify_execution_outcome(

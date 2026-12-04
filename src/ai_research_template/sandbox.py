@@ -92,8 +92,9 @@ EXCLUDED_DEVICE_PATHS: tuple[str, ...] = (
 _OUTER_PREEXEC_SCRIPT = (
     "set -eu\n"
     'marker="$1"; exp_cpu_pct="$2"; exp_mem="$3"; exp_pids="$4"; '
-    'exp_scratch_k="$5"; exp_inodes="$6"; nonce="$7"\n'
-    "shift 7\n"
+    'exp_scratch_k="$5"; exp_inodes="$6"; nonce="$7"; '
+    'systemctl_bin="$8"; unit_name="$9"\n'
+    "shift 9\n"
     'cg_path=""\n'
     "while IFS= read -r line; do\n"
     '  case "$line" in 0::*) cg_path="${line#0::}" ;; esac\n'
@@ -102,10 +103,33 @@ _OUTER_PREEXEC_SCRIPT = (
     '  printf \'CGROUP_FAIL:%s:missing_cgroup_path\\n\' "$nonce" > "$marker"\n'
     "  exit 97\n"
     "fi\n"
+    'case "$cg_path" in\n'
+    '  /*"/$unit_name") ;;\n'
+    '  *) printf \'CGROUP_FAIL:%s:unexpected_cgroup_leaf\\n\' "$nonce" > "$marker"; '
+    "exit 97 ;;\n"
+    "esac\n"
+    'mgr_load=""; mgr_cg=""\n'
+    'if mgr_out="$("$systemctl_bin" --user show '
+    '--property=LoadState,ControlGroup "$unit_name" 2>/dev/null)"; then\n'
+    "  while IFS='=' read -r mk mv; do\n"
+    '    case "$mk" in\n'
+    '      LoadState) mgr_load="$mv" ;;\n'
+    '      ControlGroup) mgr_cg="$mv" ;;\n'
+    "    esac\n"
+    "  done <<EOF\n"
+    "$mgr_out\n"
+    "EOF\n"
+    "fi\n"
+    'if [ "$mgr_load" != "loaded" ] || [ "$mgr_cg" != "$cg_path" ]; then\n'
+    '  printf \'CGROUP_FAIL:%s:manager_ack_mismatch\\n\' "$nonce" > "$marker"\n'
+    "  exit 97\n"
+    "fi\n"
+    'printf \'MANAGER_ACK:%s:%s\\n\' "$nonce" "$cg_path" > "$marker"\n'
+    'printf \'CGROUP_PATH:%s:%s\\n\' "$nonce" "$cg_path" >> "$marker"\n'
     'cg_dir="/sys/fs/cgroup${cg_path}"\n'
     'if [ ! -r "${cg_dir}/cpu.max" ] || [ ! -r "${cg_dir}/memory.max" ] '
     '|| [ ! -r "${cg_dir}/memory.swap.max" ] || [ ! -r "${cg_dir}/pids.max" ]; then\n'
-    '  printf \'CGROUP_FAIL:%s:unreadable_cgroup_files\\n\' "$nonce" > "$marker"\n'
+    '  printf \'CGROUP_FAIL:%s:unreadable_cgroup_files\\n\' "$nonce" >> "$marker"\n'
     "  exit 97\n"
     "fi\n"
     'read -r cpu_quota cpu_period < "${cg_dir}/cpu.max"\n'
@@ -114,28 +138,28 @@ _OUTER_PREEXEC_SCRIPT = (
     'read -r pids_max < "${cg_dir}/pids.max"\n'
     'case "$cpu_quota" in ""|*[!0-9]*) '
     'printf \'CGROUP_FAIL:%s:invalid_cpu_quota=%s\\n\' "$nonce" "$cpu_quota" '
-    '> "$marker"; exit 97 ;; esac\n'
+    '>> "$marker"; exit 97 ;; esac\n'
     'case "$cpu_period" in ""|0|*[!0-9]*) '
     'printf \'CGROUP_FAIL:%s:invalid_cpu_period=%s\\n\' "$nonce" "$cpu_period" '
-    '> "$marker"; exit 97 ;; esac\n'
+    '>> "$marker"; exit 97 ;; esac\n'
     'if [ "$((cpu_quota * 100))" -ne "$((exp_cpu_pct * cpu_period))" ]; then\n'
     "  printf 'CGROUP_FAIL:%s:cpu_max=%s_%s_expected_pct=%s\\n' "
-    '"$nonce" "$cpu_quota" "$cpu_period" "$exp_cpu_pct" > "$marker"\n'
+    '"$nonce" "$cpu_quota" "$cpu_period" "$exp_cpu_pct" >> "$marker"\n'
     "  exit 97\n"
     "fi\n"
     'if [ "$mem_max" != "$exp_mem" ]; then\n'
     "  printf 'CGROUP_FAIL:%s:memory_max=%s_expected=%s\\n' "
-    '"$nonce" "$mem_max" "$exp_mem" > "$marker"\n'
+    '"$nonce" "$mem_max" "$exp_mem" >> "$marker"\n'
     "  exit 97\n"
     "fi\n"
     'if [ "$swap_max" != "0" ]; then\n'
     "  printf 'CGROUP_FAIL:%s:memory_swap_max=%s_expected=0\\n' "
-    '"$nonce" "$swap_max" > "$marker"\n'
+    '"$nonce" "$swap_max" >> "$marker"\n'
     "  exit 97\n"
     "fi\n"
     'if [ "$pids_max" != "$exp_pids" ]; then\n'
     "  printf 'CGROUP_FAIL:%s:pids_max=%s_expected=%s\\n' "
-    '"$nonce" "$pids_max" "$exp_pids" > "$marker"\n'
+    '"$nonce" "$pids_max" "$exp_pids" >> "$marker"\n'
     "  exit 97\n"
     "fi\n"
     'shm_line=""\n'
@@ -144,22 +168,21 @@ _OUTER_PREEXEC_SCRIPT = (
     "done < /proc/self/mountinfo\n"
     'case "$shm_line" in\n'
     '  *" - tmpfs "*) ;;\n'
-    '  *) printf \'CGROUP_FAIL:%s:scratch_not_tmpfs\\n\' "$nonce" > "$marker"; '
+    '  *) printf \'CGROUP_FAIL:%s:scratch_not_tmpfs\\n\' "$nonce" >> "$marker"; '
     "exit 97 ;;\n"
     "esac\n"
     'super_opts="${shm_line##* }"\n'
     'case ",$super_opts," in\n'
     '  *",size=${exp_scratch_k}k,"*) ;;\n'
-    '  *) printf \'CGROUP_FAIL:%s:scratch_size_mismatch\\n\' "$nonce" > "$marker"; '
+    '  *) printf \'CGROUP_FAIL:%s:scratch_size_mismatch\\n\' "$nonce" >> "$marker"; '
     "exit 97 ;;\n"
     "esac\n"
     'case ",$super_opts," in\n'
     '  *",nr_inodes=${exp_inodes},"*) ;;\n'
-    '  *) printf \'CGROUP_FAIL:%s:scratch_inodes_mismatch\\n\' "$nonce" > "$marker"; '
+    '  *) printf \'CGROUP_FAIL:%s:scratch_inodes_mismatch\\n\' "$nonce" >> "$marker"; '
     "exit 97 ;;\n"
     "esac\n"
-    'printf \'CGROUP_OK:%s\\n\' "$nonce" > "$marker"\n'
-    'printf \'CGROUP_PATH:%s:%s\\n\' "$nonce" "$cg_path" >> "$marker"\n'
+    'printf \'CGROUP_OK:%s\\n\' "$nonce" >> "$marker"\n'
     'exec 3>>"$marker"\n'
     'exec "$@"\n'
 )
@@ -773,6 +796,7 @@ def _build_systemd_command(  # noqa: PLR0913
     )
     exec_cmd: list[str]
     if marker_path is not None and start_nonce is not None:
+        assert backend.systemctl_path is not None
         exec_cmd = [
             "/usr/bin/sh",
             "-c",
@@ -785,6 +809,8 @@ def _build_systemd_command(  # noqa: PLR0913
             str(scratch_kib),
             str(limits.scratch_inodes),
             start_nonce,
+            backend.systemctl_path,
+            unit_name,
             *bwrap_cmd,
         ]
     else:
@@ -1011,12 +1037,15 @@ def _verify_live_backend(  # noqa: PLR0911, PLR0915
             ready_line = ready_box[0].strip()
 
         if ready_line == "PROBE_READY":
+            probe_info = inspect_unit_state(backend.systemctl_path, unit_name)
+            probe_cg = probe_info.get("ControlGroup", "")
             cg_ok, cg_err = _verify_live_unit_cgroup_limits(
                 backend.systemctl_path, unit_name, probe_limits
             )
             out_rest, stderr_text = proc.communicate(input="", timeout=4.0)
             stdout_text = ready_line + "\n" + (out_rest or "")
         else:
+            probe_cg = ""
             proc.kill()
             out_rest, stderr_text = proc.communicate(timeout=3.0)
             stdout_text = ready_line + "\n" + (out_rest or "")
@@ -1027,10 +1056,15 @@ def _verify_live_backend(  # noqa: PLR0911, PLR0915
                 proc.wait(timeout=2.0)
             except (subprocess.TimeoutExpired, OSError):
                 pass
-        _force_stop_unit(backend.systemctl_path, unit_name)
+        _force_stop_unit(backend.systemctl_path, unit_name, require_cgroup_path=False)
         return False, f"Trusted pre-exec sandbox probe failed: {exc}"
 
-    stopped_ok, stop_err = _force_stop_unit(backend.systemctl_path, unit_name)
+    stopped_ok, stop_err = _force_stop_unit(
+        backend.systemctl_path,
+        unit_name,
+        expected_cgroup=probe_cg or None,
+        require_cgroup_path=bool(probe_cg),
+    )
     if not stopped_ok:
         return (
             False,
@@ -1276,6 +1310,16 @@ def _validate_ledger_entry(sid: Any, entry: Any) -> dict[str, Any]:
         raise _AdmissionLedgerError(
             f"Malformed admission ledger boot_id for {sid!r}: {boot_id!r}"
         )
+    cgroup_path = entry.get("cgroup_path")
+    if cgroup_path is not None and not isinstance(cgroup_path, str):
+        raise _AdmissionLedgerError(
+            f"Malformed admission ledger cgroup_path for {sid!r}: {cgroup_path!r}"
+        )
+    mgr_ack = entry.get("manager_acknowledged")
+    if mgr_ack is not None and not isinstance(mgr_ack, bool):
+        raise _AdmissionLedgerError(
+            f"Malformed admission ledger manager_acknowledged for {sid!r}: {mgr_ack!r}"
+        )
     return entry
 
 
@@ -1287,13 +1331,34 @@ def _is_valid_sandbox_unit_name(unit_name: Any) -> bool:
         and len(unit_name) <= 160
         and "/" not in unit_name
         and ".." not in unit_name
+        and "\x00" not in unit_name
     )
+
+
+def _is_trusted_unit_cgroup_path(cgroup_path: Any, unit_name: Any) -> bool:
+    """Validate that cgroup_path is a clean absolute path ending in exact unit_name."""
+    if not isinstance(cgroup_path, str) or not _is_valid_sandbox_unit_name(unit_name):
+        return False
+    if (
+        not cgroup_path.startswith("/")
+        or len(cgroup_path) > 512
+        or "\x00" in cgroup_path
+        or "\n" in cgroup_path
+        or "\r" in cgroup_path
+    ):
+        return False
+    parts = Path(cgroup_path).parts
+    if len(parts) < 3 or ".." in parts or "." in parts:
+        return False
+    return parts[-1] == unit_name
 
 
 def _validate_stop_evidence(  # noqa: PLR0911
     evidence: StopEvidence | None,
     expected_unit: str | None,
     current_boot: str | None,
+    *,
+    expected_cgroup: str | None = None,
 ) -> str | None:
     if not isinstance(evidence, StopEvidence):
         return "Missing or malformed StopEvidence"
@@ -1309,6 +1374,10 @@ def _validate_stop_evidence(  # noqa: PLR0911
         return f"StopEvidence non-zero tasks_current: {evidence.tasks_current!r}"
     if not evidence.cgroup_verified:
         return "StopEvidence cgroup absence/emptiness not verified"
+    if not _is_trusted_unit_cgroup_path(evidence.cgroup_path, expected_unit):
+        return "StopEvidence missing or untrusted cgroup_path"
+    if expected_cgroup is not None and evidence.cgroup_path != expected_cgroup:
+        return "StopEvidence cgroup_path does not match saved reservation cgroup_path"
     if not evidence.checked_utc:
         return "StopEvidence missing checked_utc"
     if not current_boot or evidence.boot_id != current_boot:
@@ -1336,6 +1405,7 @@ class SandboxAdmissionLedger:
         ceilings: SandboxAggregateCeilings | None = None,
         *,
         systemctl_path: str | None = None,
+        cgroup_root: Path = Path("/sys/fs/cgroup"),
         unit_inactive_checker: (
             Callable[[str | None, str | None], tuple[bool, str | None]] | None
         ) = None,
@@ -1345,6 +1415,7 @@ class SandboxAdmissionLedger:
         self._systemctl_path = (
             systemctl_path if systemctl_path is not None else shutil.which("systemctl")
         )
+        self._cgroup_root = cgroup_root
         self._unit_inactive_checker = (
             unit_inactive_checker
             if unit_inactive_checker is not None
@@ -1520,6 +1591,8 @@ class SandboxAdmissionLedger:
                 "boot_id": boot_id,
                 "unit_name": unit_name,
                 "launch_state": "reserved_pre_launch",
+                "manager_acknowledged": False,
+                "cgroup_path": None,
                 "cleanup_status": "active",
                 "cpu_cores": limits.cpu_cores,
                 "memory_mib": limits.memory_mib,
@@ -1540,12 +1613,15 @@ class SandboxAdmissionLedger:
             except OSError:
                 pass
 
-    def mark_launched(self, sandbox_id: str) -> tuple[bool, str | None]:
-        """Transition a reservation from reserved_pre_launch to launched."""
+    def mark_submitting(self, sandbox_id: str) -> tuple[bool, str | None]:  # noqa: PLR0911
+        """Transition reserved_pre_launch -> submitting right before Popen."""
+        boot_id = _current_boot_id()
+        if boot_id is None:
+            return False, "Admission ledger mark_submitting failed: boot_id unavailable"
         try:
             fd = self._open_lock_fd()
         except (OSError, _AdmissionLedgerError) as exc:
-            return False, f"Admission ledger mark_launched failed: {exc}"
+            return False, f"Admission ledger mark_submitting failed: {exc}"
 
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -1553,11 +1629,126 @@ class SandboxAdmissionLedger:
             entry = active.get(sandbox_id)
             if entry is None:
                 return False, f"Reservation missing for {sandbox_id}"
-            entry["launch_state"] = "launched"
+            if entry.get("launch_state") != "reserved_pre_launch":
+                return (
+                    False,
+                    "Cannot mark_submitting: entry is not in reserved_pre_launch",
+                )
+            if (
+                entry.get("supervisor_pid") != os.getpid()
+                or entry.get("boot_id") != boot_id
+            ):
+                return (
+                    False,
+                    "Cannot mark_submitting: supervisor_pid or boot_id mismatch",
+                )
+            entry["launch_state"] = "submitting"
+            entry["manager_acknowledged"] = False
             self._save_active_unlocked(active)
             return True, None
         except (OSError, _AdmissionLedgerError) as exc:
-            return False, f"Admission ledger mark_launched failed: {exc}"
+            return False, f"Admission ledger mark_submitting failed: {exc}"
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def record_launch_acknowledged(  # noqa: PLR0911
+        self, sandbox_id: str, *, cgroup_path: str
+    ) -> tuple[bool, str | None]:
+        """Record authenticated systemd manager ack and exact kernel cgroup path."""
+        try:
+            fd = self._open_lock_fd()
+        except (OSError, _AdmissionLedgerError) as exc:
+            return False, f"Admission ledger record_launch_acknowledged failed: {exc}"
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            active = self._load_active_unlocked()
+            entry = active.get(sandbox_id)
+            if entry is None:
+                return False, f"Reservation missing for {sandbox_id}"
+            unit_name = entry.get("unit_name")
+            if not _is_trusted_unit_cgroup_path(cgroup_path, unit_name):
+                return (
+                    False,
+                    "Refusing record_launch_acknowledged: untrusted cgroup_path",
+                )
+            if entry.get("launch_state") not in {"submitting", "acknowledged"}:
+                return (
+                    False,
+                    "Cannot record_launch_acknowledged from launch_state="
+                    f"{entry.get('launch_state')!r}",
+                )
+            existing_cg = entry.get("cgroup_path")
+            if existing_cg is not None and existing_cg != cgroup_path:
+                return (
+                    False,
+                    "Refusing record_launch_acknowledged: conflicting cgroup_path",
+                )
+            entry["launch_state"] = "acknowledged"
+            entry["manager_acknowledged"] = True
+            entry["cgroup_path"] = cgroup_path
+            self._save_active_unlocked(active)
+            return True, None
+        except (OSError, _AdmissionLedgerError) as exc:
+            return False, f"Admission ledger record_launch_acknowledged failed: {exc}"
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def abort_unsubmitted(  # noqa: PLR0911
+        self, sandbox_id: str
+    ) -> tuple[bool, str | None]:
+        """Release ONLY when Popen failed before any launch request was sent."""
+        boot_id = _current_boot_id()
+        if boot_id is None:
+            return False, "Unsubmitted abort refused: boot_id unavailable"
+        try:
+            fd = self._open_lock_fd()
+        except (OSError, _AdmissionLedgerError) as exc:
+            return False, f"Admission ledger abort_unsubmitted failed: {exc}"
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            active = self._load_active_unlocked()
+            entry = active.get(sandbox_id)
+            if entry is None:
+                return True, None
+            if entry.get("launch_state") != "submitting":
+                return (
+                    False,
+                    "Refusing abort_unsubmitted: entry is not in submitting state",
+                )
+            if entry.get("manager_acknowledged") or entry.get("cgroup_path"):
+                return (
+                    False,
+                    "Refusing abort_unsubmitted: launch already acknowledged",
+                )
+            if (
+                entry.get("supervisor_pid") != os.getpid()
+                or entry.get("boot_id") != boot_id
+            ):
+                return (
+                    False,
+                    "Refusing abort_unsubmitted: supervisor_pid or boot_id mismatch",
+                )
+            active.pop(sandbox_id, None)
+            self._save_active_unlocked(active)
+            return True, None
+        except (OSError, _AdmissionLedgerError) as exc:
+            return False, f"Admission ledger abort_unsubmitted failed: {exc}"
         finally:
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -1614,10 +1805,10 @@ class SandboxAdmissionLedger:
             except OSError:
                 pass
 
-    def release_after_verified_stop(
+    def release_after_verified_stop(  # noqa: PLR0911
         self, sandbox_id: str, *, evidence: StopEvidence | None
     ) -> tuple[bool, str | None]:
-        """Release a launched slot ONLY with complete, verified StopEvidence."""
+        """Release an acknowledged slot ONLY with verified exact-cgroup StopEvidence."""
         current_boot = _current_boot_id()
         try:
             fd = self._open_lock_fd()
@@ -1630,8 +1821,23 @@ class SandboxAdmissionLedger:
             entry = active.get(sandbox_id)
             if entry is None:
                 return False, f"Cannot release missing reservation: {sandbox_id}"
+            if not entry.get("manager_acknowledged"):
+                return (
+                    False,
+                    "Refusing release: unit launch was never acknowledged by manager",
+                )
+            saved_cg = entry.get("cgroup_path")
+            unit_name = entry.get("unit_name")
+            if not _is_trusted_unit_cgroup_path(saved_cg, unit_name):
+                return (
+                    False,
+                    "Refusing release: reservation lacks a trusted saved cgroup_path",
+                )
             ev_err = _validate_stop_evidence(
-                evidence, entry.get("unit_name"), current_boot
+                evidence,
+                unit_name,
+                current_boot,
+                expected_cgroup=saved_cg,
             )
             if ev_err is not None:
                 return False, f"Refusing release without valid stop evidence: {ev_err}"
@@ -1657,6 +1863,7 @@ class SandboxAdmissionLedger:
         error: str | None = None,
         cleanup_status: str = "unconfirmed_stop",
         cgroup_path: str | None = None,
+        manager_acknowledged: bool | None = None,
     ) -> tuple[bool, str | None]:
         """Retain budget reservation and record unconfirmed/error cleanup state."""
         try:
@@ -1668,10 +1875,20 @@ class SandboxAdmissionLedger:
             fcntl.flock(fd, fcntl.LOCK_EX)
             active = self._load_active_unlocked()
             if sandbox_id in active:
-                active[sandbox_id]["cleanup_status"] = cleanup_status
-                active[sandbox_id]["cleanup_error"] = error
-                if cgroup_path:
-                    active[sandbox_id]["cgroup_path"] = cgroup_path
+                entry = active[sandbox_id]
+                entry["cleanup_status"] = cleanup_status
+                entry["cleanup_error"] = error
+                unit_name = entry.get("unit_name")
+                if cgroup_path and _is_trusted_unit_cgroup_path(cgroup_path, unit_name):
+                    entry["cgroup_path"] = cgroup_path
+                    if manager_acknowledged is True:
+                        entry["manager_acknowledged"] = True
+                        entry["launch_state"] = "acknowledged"
+                elif manager_acknowledged is True and _is_trusted_unit_cgroup_path(
+                    entry.get("cgroup_path"), unit_name
+                ):
+                    entry["manager_acknowledged"] = True
+                    entry["launch_state"] = "acknowledged"
                 self._save_active_unlocked(active)
             return True, None
         except (OSError, _AdmissionLedgerError) as exc:
@@ -1721,6 +1938,7 @@ class SandboxAdmissionLedger:
 
         entries: list[SlotReclaimEntry] = []
         reclaimed_ids: list[str] = []
+        state_dirty = False
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             active = self._load_active_unlocked()
@@ -1771,6 +1989,9 @@ class SandboxAdmissionLedger:
                 launch_state = str(entry.get("launch_state", "unknown"))
                 cleanup_st = str(entry.get("cleanup_status", "active"))
                 saved_cg = entry.get("cgroup_path")
+                mgr_ack = bool(entry.get("manager_acknowledged")) or (
+                    launch_state == "acknowledged"
+                )
                 same_boot = entry_boot is None or entry_boot == eff_boot
 
                 if same_boot and cleanup_st == "active" and _pid_is_alive(pid):
@@ -1806,7 +2027,11 @@ class SandboxAdmissionLedger:
                     continue
                 assert isinstance(unit_name, str)
 
-                if not same_boot and isinstance(entry_boot, str) and entry_boot:
+                if (
+                    not same_boot
+                    and isinstance(entry_boot, str)
+                    and len(entry_boot) >= 16
+                ):
                     # Different kernel boot_id: prior-boot cgroups cannot survive,
                     # still verify systemd manager responds & unit is inactive.
                     inactive, reason = self._unit_inactive_checker(
@@ -1860,9 +2085,9 @@ class SandboxAdmissionLedger:
                         )
                     continue
 
-                # Same boot: never rely on bare unit absence (LoadState=not-found)
-                # when launch progress is unconfirmed or supervisor died/errored.
-                if launch_state != "launched":
+                # Same boot: reserved_pre_launch without live supervisor cannot prove
+                # whether submission raced before supervisor death.
+                if launch_state == "reserved_pre_launch":
                     entries.append(
                         _make_entry(
                             slot_id=sid,
@@ -1873,27 +2098,115 @@ class SandboxAdmissionLedger:
                             slot_cleanup=cleanup_st,
                             action="kept_unconfirmed_launch_same_boot",
                             reclaimed=False,
-                            reason="Launch progress unconfirmed on current boot; "
-                            "unit absence alone is not proof of termination",
+                            reason="Reservation stayed in reserved_pre_launch on "
+                            "current boot; unit absence alone is not proof",
                         )
                     )
                     continue
+
+                target_cg: str | None = None
+                if mgr_ack:
+                    if not _is_trusted_unit_cgroup_path(saved_cg, unit_name):
+                        entries.append(
+                            _make_entry(
+                                slot_id=sid,
+                                slot_unit=unit_name,
+                                slot_pid=pid,
+                                slot_boot=entry_boot,
+                                slot_launch=launch_state,
+                                slot_cleanup=cleanup_st,
+                                action="kept_missing_or_malformed_cgroup_same_boot",
+                                reclaimed=False,
+                                reason="Acknowledged reservation lacks a valid trusted "
+                                "saved cgroup path; fail-closed",
+                            )
+                        )
+                        continue
+                    assert isinstance(saved_cg, str)
+                    target_cg = saved_cg
+                else:
+                    # Submitting/unknown or legacy unacknowledged entry: only live
+                    # authenticated manager acknowledgement with a trusted ControlGroup
+                    # can establish cgroup identity on the current boot.
+                    if not self._systemctl_path:
+                        entries.append(
+                            _make_entry(
+                                slot_id=sid,
+                                slot_unit=unit_name,
+                                slot_pid=pid,
+                                slot_boot=entry_boot,
+                                slot_launch=launch_state,
+                                slot_cleanup=cleanup_st,
+                                action="kept_manager_uncertain_same_boot",
+                                reclaimed=False,
+                                reason="Missing systemctl_path; cannot verify manager",
+                            )
+                        )
+                        continue
+                    live_info = inspect_unit_state(self._systemctl_path, unit_name)
+                    if "_error" in live_info:
+                        entries.append(
+                            _make_entry(
+                                slot_id=sid,
+                                slot_unit=unit_name,
+                                slot_pid=pid,
+                                slot_boot=entry_boot,
+                                slot_launch=launch_state,
+                                slot_cleanup=cleanup_st,
+                                action="kept_manager_uncertain_same_boot",
+                                reclaimed=False,
+                                reason=(
+                                    f"Manager state uncertain: {live_info['_error']}"
+                                ),
+                            )
+                        )
+                        continue
+                    live_load = live_info.get("LoadState", "")
+                    live_cg = live_info.get("ControlGroup", "")
+                    if live_load == "loaded" and _is_trusted_unit_cgroup_path(
+                        live_cg, unit_name
+                    ):
+                        target_cg = live_cg
+                        if not dry_run:
+                            entry["launch_state"] = "acknowledged"
+                            entry["manager_acknowledged"] = True
+                            entry["cgroup_path"] = live_cg
+                            state_dirty = True
+                    else:
+                        entries.append(
+                            _make_entry(
+                                slot_id=sid,
+                                slot_unit=unit_name,
+                                slot_pid=pid,
+                                slot_boot=entry_boot,
+                                slot_launch=launch_state,
+                                slot_cleanup=cleanup_st,
+                                action="kept_unconfirmed_submission_same_boot",
+                                reclaimed=False,
+                                reason="Neither authenticated manager acknowledgement "
+                                "nor trusted cgroup identity exists on current boot",
+                            )
+                        )
+                        continue
 
                 if stop_first and not dry_run and self._systemctl_path:
                     _force_stop_unit(
                         self._systemctl_path,
                         unit_name,
-                        expected_cgroup=saved_cg if isinstance(saved_cg, str) else None,
+                        expected_cgroup=target_cg,
+                        cgroup_root=self._cgroup_root,
                     )
 
-                # Same-boot launched slot requires positive stop evidence
-                # (LoadState=loaded & inactive/failed + verified cgroup), not bare
-                # not-found absence alone.
+                # With an acknowledged, trusted exact cgroup path, verify that manager
+                # responds cleanly, unit is inactive/failed, and the exact cgroup path
+                # is empty or absent (handles systemd GC unloading the unit after stop).
                 ev = verify_unit_stop_evidence(
                     self._systemctl_path,
                     unit_name,
-                    expected_cgroup=saved_cg if isinstance(saved_cg, str) else None,
-                    require_loaded_unit=True,
+                    expected_cgroup=target_cg,
+                    require_loaded_unit=False,
+                    require_cgroup_path=True,
+                    cgroup_root=self._cgroup_root,
                 )
                 if not ev.verified_inactive:
                     entries.append(
@@ -1907,7 +2220,8 @@ class SandboxAdmissionLedger:
                             action="kept_no_positive_stop_evidence_same_boot",
                             reclaimed=False,
                             reason=ev.reason
-                            or "Positive unit stop evidence not confirmed",
+                            or "Positive unit stop and exact cgroup emptiness "
+                            "not confirmed",
                         )
                     )
                     continue
@@ -1923,8 +2237,8 @@ class SandboxAdmissionLedger:
                             slot_cleanup=cleanup_st,
                             action="reclaimable_verified_stop",
                             reclaimed=False,
-                            reason="Positive unit stop and cgroup emptiness confirmed"
-                            " (dry-run)",
+                            reason="Verified inactive unit and empty/absent saved "
+                            "exact cgroup path (dry-run)",
                         )
                     )
                 else:
@@ -1939,13 +2253,14 @@ class SandboxAdmissionLedger:
                             slot_cleanup=cleanup_st,
                             action="reclaimed_verified_stop",
                             reclaimed=True,
-                            reason="Positive unit stop and cgroup emptiness confirmed",
+                            reason="Verified inactive unit and empty/absent saved "
+                            "exact cgroup path",
                         )
                     )
                     if self._systemctl_path:
                         _reset_failed_unit_best_effort(self._systemctl_path, unit_name)
 
-            if reclaimed_ids and not dry_run:
+            if (reclaimed_ids or state_dirty) and not dry_run:
                 for sid in reclaimed_ids:
                     active.pop(sid, None)
                 self._save_active_unlocked(active)
@@ -1988,6 +2303,7 @@ def reclaim_sandbox_slots(  # noqa: PLR0913
     stop_first: bool = False,
     systemctl_path: str | None = None,
     current_boot_id: str | None = None,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
     unit_inactive_checker: (
         Callable[[str | None, str | None], tuple[bool, str | None]] | None
     ) = None,
@@ -1996,6 +2312,7 @@ def reclaim_sandbox_slots(  # noqa: PLR0913
     ledger = SandboxAdmissionLedger(
         admission_dir if admission_dir is not None else default_admission_dir(),
         systemctl_path=systemctl_path,
+        cgroup_root=cgroup_root,
         unit_inactive_checker=unit_inactive_checker,
     )
     return ledger.reclaim(
@@ -2080,12 +2397,13 @@ def _reset_failed_unit_best_effort(systemctl_path: str, unit_name: str) -> None:
         pass
 
 
-def verify_unit_stop_evidence(  # noqa: PLR0911
+def verify_unit_stop_evidence(  # noqa: PLR0911, PLR0913
     systemctl_path: str | None,
     unit_name: str | None,
     *,
     expected_cgroup: str | None = None,
     require_loaded_unit: bool = False,
+    require_cgroup_path: bool = True,
     cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> StopEvidence:
     """Collect fail-closed StopEvidence for a named transient unit and its cgroup."""
@@ -2129,7 +2447,39 @@ def verify_unit_stop_evidence(  # noqa: PLR0911
     sub_state = info.get("SubState", "")
     tasks = info.get("TasksCurrent", "")
     reported_cg = info.get("ControlGroup", "")
-    eff_cg = reported_cg or expected_cgroup or ""
+
+    if reported_cg and not _is_trusted_unit_cgroup_path(reported_cg, unit_name):
+        return _fail(
+            f"Malformed manager ControlGroup path for {unit_name}: {reported_cg!r}",
+            load_state=load_state,
+            active_state=active_state,
+            sub_state=sub_state,
+            tasks_current=tasks,
+            cgroup_path=reported_cg,
+        )
+    if expected_cgroup is not None and not _is_trusted_unit_cgroup_path(
+        expected_cgroup, unit_name
+    ):
+        return _fail(
+            f"Malformed saved cgroup path for {unit_name}: {expected_cgroup!r}",
+            load_state=load_state,
+            active_state=active_state,
+            sub_state=sub_state,
+            tasks_current=tasks,
+            cgroup_path=expected_cgroup,
+        )
+    if reported_cg and expected_cgroup and reported_cg != expected_cgroup:
+        return _fail(
+            f"Manager ControlGroup {reported_cg!r} disagrees with saved cgroup "
+            f"{expected_cgroup!r}",
+            load_state=load_state,
+            active_state=active_state,
+            sub_state=sub_state,
+            tasks_current=tasks,
+            cgroup_path=expected_cgroup,
+        )
+
+    eff_cg = expected_cgroup or reported_cg or ""
 
     if require_loaded_unit and load_state != "loaded":
         return _fail(
@@ -2163,42 +2513,89 @@ def verify_unit_stop_evidence(  # noqa: PLR0911
             tasks_current=tasks,
             cgroup_path=eff_cg or None,
         )
-    if eff_cg:
-        if not eff_cg.startswith("/") or ".." in Path(eff_cg).parts:
+
+    if not eff_cg:
+        if require_cgroup_path:
             return _fail(
-                f"Invalid ControlGroup path for {unit_name}: {eff_cg!r}",
+                f"Unit {unit_name} has no known trusted cgroup path "
+                "(empty ControlGroup is not proof of stop)",
+                load_state=load_state,
+                active_state=active_state,
+                sub_state=sub_state,
+                tasks_current=tasks,
+                cgroup_path=None,
+            )
+        return StopEvidence(
+            unit_name=unit_name,
+            verified_inactive=True,
+            load_state=load_state,
+            active_state=active_state,
+            sub_state=sub_state,
+            tasks_current=tasks,
+            cgroup_path=None,
+            cgroup_verified=False,
+            checked_utc=checked_utc,
+            boot_id=boot_id,
+            reason=None,
+        )
+
+    cg_dir = cgroup_root / eff_cg.lstrip("/")
+    try:
+        st_cg = os.lstat(cg_dir)
+    except FileNotFoundError:
+        st_cg = None
+    except OSError as exc:
+        return _fail(
+            f"Cannot stat cgroup {cg_dir}: {exc}",
+            load_state=load_state,
+            active_state=active_state,
+            sub_state=sub_state,
+            tasks_current=tasks,
+            cgroup_path=eff_cg,
+        )
+
+    if st_cg is not None:
+        if stat.S_ISLNK(st_cg.st_mode) or not stat.S_ISDIR(st_cg.st_mode):
+            return _fail(
+                f"Untrusted non-directory/symlink cgroup path: {cg_dir}",
                 load_state=load_state,
                 active_state=active_state,
                 sub_state=sub_state,
                 tasks_current=tasks,
                 cgroup_path=eff_cg,
             )
-        cg_dir = cgroup_root / eff_cg.lstrip("/")
-        if cg_dir.exists():
-            try:
-                procs = (cg_dir / "cgroup.procs").read_text(encoding="utf-8").strip()
-                events = (cg_dir / "cgroup.events").read_text(encoding="utf-8")
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
+        try:
+            procs = (cg_dir / "cgroup.procs").read_text(encoding="utf-8").strip()
+            events = (cg_dir / "cgroup.events").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            if cg_dir.exists():
                 return _fail(
-                    f"Cannot verify cgroup {cg_dir} emptiness: {exc}",
+                    f"Unit cgroup {cg_dir} exists but lacks cgroup.procs/cgroup.events",
                     load_state=load_state,
                     active_state=active_state,
                     sub_state=sub_state,
                     tasks_current=tasks,
                     cgroup_path=eff_cg,
                 )
-            else:
-                if procs or "populated 0" not in events:
-                    return _fail(
-                        f"Unit cgroup {cg_dir} still populated",
-                        load_state=load_state,
-                        active_state=active_state,
-                        sub_state=sub_state,
-                        tasks_current=tasks,
-                        cgroup_path=eff_cg,
-                    )
+        except OSError as exc:
+            return _fail(
+                f"Cannot verify cgroup {cg_dir} emptiness: {exc}",
+                load_state=load_state,
+                active_state=active_state,
+                sub_state=sub_state,
+                tasks_current=tasks,
+                cgroup_path=eff_cg,
+            )
+        else:
+            if procs or "populated 0" not in events:
+                return _fail(
+                    f"Unit cgroup {cg_dir} still populated",
+                    load_state=load_state,
+                    active_state=active_state,
+                    sub_state=sub_state,
+                    tasks_current=tasks,
+                    cgroup_path=eff_cg,
+                )
 
     return StopEvidence(
         unit_name=unit_name,
@@ -2207,7 +2604,7 @@ def verify_unit_stop_evidence(  # noqa: PLR0911
         active_state=active_state,
         sub_state=sub_state,
         tasks_current=tasks,
-        cgroup_path=eff_cg or None,
+        cgroup_path=eff_cg,
         cgroup_verified=True,
         checked_utc=checked_utc,
         boot_id=boot_id,
@@ -2220,29 +2617,37 @@ def is_unit_confirmed_inactive(
     unit_name: str | None,
     *,
     expected_cgroup: str | None = None,
+    require_cgroup_path: bool = False,
     cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> tuple[bool, str | None]:
-    """Fail-closed check confirming a named unit and its cgroup are inactive/absent."""
+    """Fail-closed check confirming a named unit (and known cgroup) is inactive."""
     ev = verify_unit_stop_evidence(
         systemctl_path,
         unit_name,
         expected_cgroup=expected_cgroup,
         require_loaded_unit=False,
+        require_cgroup_path=require_cgroup_path,
         cgroup_root=cgroup_root,
     )
     return ev.verified_inactive, ev.reason
 
 
-def _force_stop_unit(
+def _force_stop_unit(  # noqa: PLR0913
     systemctl_path: str,
     unit_name: str,
     *,
     expected_cgroup: str | None = None,
+    require_cgroup_path: bool = True,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
     wait_timeout_sec: float = 2.0,
 ) -> tuple[bool, str | None]:
     """Terminate transient unit cgroup and confirm inactivity/cgroup absence."""
     ev = verify_unit_stop_evidence(
-        systemctl_path, unit_name, expected_cgroup=expected_cgroup
+        systemctl_path,
+        unit_name,
+        expected_cgroup=expected_cgroup,
+        require_cgroup_path=require_cgroup_path,
+        cgroup_root=cgroup_root,
     )
     if ev.verified_inactive:
         return True, None
@@ -2266,14 +2671,22 @@ def _force_stop_unit(
     deadline = time.monotonic() + wait_timeout_sec
     while time.monotonic() < deadline:
         ev = verify_unit_stop_evidence(
-            systemctl_path, unit_name, expected_cgroup=expected_cgroup
+            systemctl_path,
+            unit_name,
+            expected_cgroup=expected_cgroup,
+            require_cgroup_path=require_cgroup_path,
+            cgroup_root=cgroup_root,
         )
         if ev.verified_inactive:
             return True, None
         last_reason = ev.reason
         time.sleep(0.05)
     ev = verify_unit_stop_evidence(
-        systemctl_path, unit_name, expected_cgroup=expected_cgroup
+        systemctl_path,
+        unit_name,
+        expected_cgroup=expected_cgroup,
+        require_cgroup_path=require_cgroup_path,
+        cgroup_root=cgroup_root,
     )
     if ev.verified_inactive:
         return True, None
@@ -2448,6 +2861,8 @@ class _ExecutionOutcome:
     cleanup_error: str | None
     cgroup_path: str | None = None
     stop_evidence: StopEvidence | None = None
+    submission_status: str = "resolved"  # not_sent | resolved | uncertain
+    manager_acknowledged: bool = False
 
 
 def _create_run_marker_file(ledger_dir: Path, sandbox_id: str) -> Path:
@@ -2487,8 +2902,23 @@ def _read_marker_lines(marker_path: Path) -> tuple[list[str] | None, str | None]
         os.close(fd)
 
 
+def _extract_acknowledged_cgroup_path(
+    marker_lines: list[str] | None, start_nonce: str, unit_name: str
+) -> str | None:
+    """Return exact cgroup path ONLY when authenticated MANAGER_ACK matches unit."""
+    if not marker_lines:
+        return None
+    ack_prefix = f"MANAGER_ACK:{start_nonce}:"
+    for ln in marker_lines:
+        if ln.startswith(ack_prefix):
+            val = ln[len(ack_prefix) :].strip()
+            if _is_trusted_unit_cgroup_path(val, unit_name):
+                return val
+    return None
+
+
 def _extract_cgroup_path(
-    marker_lines: list[str] | None, start_nonce: str
+    marker_lines: list[str] | None, start_nonce: str, unit_name: str | None = None
 ) -> str | None:
     if not marker_lines:
         return None
@@ -2496,7 +2926,10 @@ def _extract_cgroup_path(
     for ln in marker_lines:
         if ln.startswith(prefix):
             val = ln[len(prefix) :].strip()
-            if val.startswith("/") and ".." not in Path(val).parts:
+            if unit_name is not None:
+                if _is_trusted_unit_cgroup_path(val, unit_name):
+                    return val
+            elif val.startswith("/") and ".." not in Path(val).parts:
                 return val
     return None
 
@@ -2513,8 +2946,8 @@ def _classify_execution_outcome(  # noqa: PLR0911, PLR0913
     """Classify execution status from positive start marker using fixed reasons.
 
     Never embeds raw ``stderr`` into ``refusal_reason`` (which may be persisted).
-    ``command_executed=True`` records that pre-exec checks passed and ``exec`` was
-    reached; success still requires ``returncode == 0`` and confirmed cleanup.
+    Ambiguous no-marker outcomes and SIGKILL exits without positive OOM proof are
+    classified as ``unknown`` rather than guessing a loose cause label.
     """
     _ = stderr  # intentionally excluded from persisted refusal_reason
     if marker_lines is None:
@@ -2551,7 +2984,7 @@ def _classify_execution_outcome(  # noqa: PLR0911, PLR0913
         if returncode == 0:
             return "completed", True, None
         if returncode in {137, -9}:
-            return "resource_exhausted", True, None
+            return "unknown", True, "sandbox_sigkill_cause_unknown"
         if returncode is None:
             return "unknown", True, "sandbox_process_returncode_unavailable"
         return "failed", True, None
@@ -2569,16 +3002,11 @@ def _classify_execution_outcome(  # noqa: PLR0911, PLR0913
             "sandbox_bwrap_setup_or_marker_write_failed_before_exec",
         )
 
-    if timed_out or returncode in {0, None}:
-        return (
-            "unknown",
-            False,
-            "sandbox_launch_uncertain_missing_preexec_marker",
-        )
+    # Without any positive pre-exec/fail marker, execution status is ambiguous.
     return (
-        "refused",
+        "unknown",
         False,
-        "sandbox_systemd_launch_failed_before_preexec",
+        "sandbox_execution_ambiguous_missing_marker",
     )
 
 
@@ -2590,10 +3018,12 @@ def _execute_systemd_bwrap(  # noqa: PLR0913, PLR0915
     timeout_sec: float,
     marker_path: Path,
     start_nonce: str,
+    on_acknowledged: Callable[[str], Any] | None = None,
 ) -> _ExecutionOutcome:
     """Run bounded-drain systemd+bwrap unit and collect verified StopEvidence."""
     timed_out = False
     returncode: int | None = None
+    submission_resolved = False
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
     out_trunc = [False]
@@ -2627,6 +3057,8 @@ def _execute_systemd_bwrap(  # noqa: PLR0913, PLR0915
             cleanup_error=None,
             cgroup_path=None,
             stop_evidence=None,
+            submission_status="not_sent",
+            manager_acknowledged=False,
         )
 
     t_out = threading.Thread(
@@ -2642,38 +3074,131 @@ def _execute_systemd_bwrap(  # noqa: PLR0913, PLR0915
     t_out.start()
     t_err.start()
 
+    done_event = threading.Event()
+    ack_recorded_cg: list[str] = []
+
+    def _observe_ack() -> None:
+        while not done_event.wait(0.025):
+            lines, _ = _read_marker_lines(marker_path)
+            obs = _extract_acknowledged_cgroup_path(lines, start_nonce, unit_name)
+            if obs is not None:
+                ack_recorded_cg.append(obs)
+                if on_acknowledged is not None:
+                    try:
+                        on_acknowledged(obs)
+                    except Exception:
+                        pass
+                return
+
+    t_ack = threading.Thread(target=_observe_ack, daemon=True)
+    t_ack.start()
+
     cleanup_confirmed = False
     cleanup_error: str | None = None
     cgroup_path: str | None = None
+    manager_acknowledged = False
     stop_evidence: StopEvidence | None = None
     marker_lines: list[str] | None = None
     marker_err: str | None = None
+    live_obs_cg: str | None = None
     try:
         returncode = proc.wait(timeout=timeout_sec)
+        submission_resolved = True
     except subprocess.TimeoutExpired:
         timed_out = True
-        _force_stop_unit(systemctl_path, unit_name)
+        pre_lines, _ = _read_marker_lines(marker_path)
+        live_obs_cg = _extract_acknowledged_cgroup_path(
+            pre_lines, start_nonce, unit_name
+        )
+        if live_obs_cg is None:
+            live_info = inspect_unit_state(systemctl_path, unit_name)
+            live_cg = live_info.get("ControlGroup", "")
+            if live_info.get("LoadState") == "loaded" and _is_trusted_unit_cgroup_path(
+                live_cg, unit_name
+            ):
+                live_obs_cg = live_cg
+        _force_stop_unit(
+            systemctl_path,
+            unit_name,
+            expected_cgroup=live_obs_cg,
+            require_cgroup_path=bool(live_obs_cg),
+        )
         try:
             proc.kill()
         except OSError:
             pass
         try:
             returncode = proc.wait(timeout=3.0)
+            submission_resolved = True
         except subprocess.TimeoutExpired:
             returncode = None
+            submission_resolved = False
     finally:
+        done_event.set()
+        t_ack.join(timeout=0.5)
         marker_lines, marker_err = _read_marker_lines(marker_path)
-        cgroup_path = _extract_cgroup_path(marker_lines, start_nonce)
-        cleanup_confirmed, cleanup_error = _force_stop_unit(
-            systemctl_path, unit_name, expected_cgroup=cgroup_path
-        )
-        if cleanup_confirmed:
-            stop_evidence = verify_unit_stop_evidence(
-                systemctl_path, unit_name, expected_cgroup=cgroup_path
+        ack_cg = _extract_acknowledged_cgroup_path(marker_lines, start_nonce, unit_name)
+        if ack_cg is None and ack_recorded_cg:
+            ack_cg = ack_recorded_cg[0]
+        if ack_cg is None and live_obs_cg is not None:
+            ack_cg = live_obs_cg
+        if ack_cg is None:
+            post_info = inspect_unit_state(systemctl_path, unit_name)
+            post_cg = post_info.get("ControlGroup", "")
+            if post_info.get("LoadState") == "loaded" and _is_trusted_unit_cgroup_path(
+                post_cg, unit_name
+            ):
+                ack_cg = post_cg
+
+        if ack_cg is not None:
+            manager_acknowledged = True
+            cgroup_path = ack_cg
+            if not ack_recorded_cg and on_acknowledged is not None:
+                try:
+                    on_acknowledged(ack_cg)
+                except Exception:
+                    pass
+        else:
+            # Record any unacknowledged marker cgroup only if trusted; never mark ack.
+            cgroup_path = _extract_cgroup_path(marker_lines, start_nonce, unit_name)
+
+        if submission_resolved and manager_acknowledged and cgroup_path is not None:
+            cleanup_confirmed, cleanup_error = _force_stop_unit(
+                systemctl_path,
+                unit_name,
+                expected_cgroup=cgroup_path,
+                require_cgroup_path=True,
             )
-            if not stop_evidence.verified_inactive:
-                cleanup_confirmed = False
-                cleanup_error = stop_evidence.reason
+            if cleanup_confirmed:
+                stop_evidence = verify_unit_stop_evidence(
+                    systemctl_path,
+                    unit_name,
+                    expected_cgroup=cgroup_path,
+                    require_cgroup_path=True,
+                )
+                if not stop_evidence.verified_inactive:
+                    cleanup_confirmed = False
+                    cleanup_error = stop_evidence.reason
+        else:
+            # Best-effort stop so nothing lingers, but NEVER confirm release without
+            # resolved submission + authenticated manager ack + exact trusted cgroup.
+            _force_stop_unit(
+                systemctl_path,
+                unit_name,
+                expected_cgroup=cgroup_path,
+                require_cgroup_path=False,
+            )
+            cleanup_confirmed = False
+            stop_evidence = None
+            if not submission_resolved:
+                cleanup_error = (
+                    f"Launcher submission for {unit_name} did not conclusively resolve"
+                )
+            else:
+                cleanup_error = (
+                    f"Unit {unit_name} lacks authenticated manager acknowledgement "
+                    "and exact trusted cgroup path; retaining reservation"
+                )
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
         try:
@@ -2706,6 +3231,8 @@ def _execute_systemd_bwrap(  # noqa: PLR0913, PLR0915
         cleanup_error=cleanup_error,
         cgroup_path=cgroup_path,
         stop_evidence=stop_evidence,
+        submission_status="resolved" if submission_resolved else "uncertain",
+        manager_acknowledged=manager_acknowledged,
     )
 
 
@@ -2805,13 +3332,13 @@ def run_sandbox(  # noqa: PLR0913, PLR0915
         ledger.abort_pre_launch(sandbox_id)
         return _refuse(f"Cannot prepare trusted pre-exec marker file: {exc}")
 
-    marked_launched, launch_mark_err = ledger.mark_launched(sandbox_id)
-    if not marked_launched:
+    marked_submitting, sub_mark_err = ledger.mark_submitting(sandbox_id)
+    if not marked_submitting:
         try:
             marker_path.unlink(missing_ok=True)
         except OSError:
             pass
-        return _refuse(launch_mark_err or "Cannot transition reservation to launched")
+        return _refuse(sub_mark_err or "Cannot transition reservation to submitting")
 
     bwrap_cmd = _build_bwrap_args(
         backend.bwrap_path,
@@ -2837,15 +3364,34 @@ def run_sandbox(  # noqa: PLR0913, PLR0915
             timeout_sec=eff_limits.timeout_sec,
             marker_path=marker_path,
             start_nonce=start_nonce,
+            on_acknowledged=lambda cg: ledger.record_launch_acknowledged(
+                sandbox_id, cgroup_path=cg
+            ),
         )
     except BaseException:
         # On supervisor abnormality, NEVER casually release the reservation;
-        # attempt unit stop and retain slot for explicit user reclaim.
-        _stopped_ok, stop_err = _force_stop_unit(backend.systemctl_path, unit_name)
+        # capture any acknowledged cgroup identity, attempt unit stop, and retain slot.
+        exc_lines, _ = _read_marker_lines(marker_path)
+        exc_cg = _extract_acknowledged_cgroup_path(exc_lines, start_nonce, unit_name)
+        if exc_cg is None:
+            exc_info = inspect_unit_state(backend.systemctl_path, unit_name)
+            cand_cg = exc_info.get("ControlGroup", "")
+            if exc_info.get("LoadState") == "loaded" and _is_trusted_unit_cgroup_path(
+                cand_cg, unit_name
+            ):
+                exc_cg = cand_cg
+        _stopped_ok, stop_err = _force_stop_unit(
+            backend.systemctl_path,
+            unit_name,
+            expected_cgroup=exc_cg,
+            require_cgroup_path=bool(exc_cg),
+        )
         ledger.mark_unconfirmed(
             sandbox_id,
             error=stop_err or "supervisor_interrupted_or_failed",
             cleanup_status="supervisor_error",
+            cgroup_path=exc_cg,
+            manager_acknowledged=bool(exc_cg),
         )
         try:
             marker_path.unlink(missing_ok=True)
@@ -2853,12 +3399,9 @@ def run_sandbox(  # noqa: PLR0913, PLR0915
             pass
         raise
 
-    if not outcome.unit_launched:
-        # Popen failed before unit launch; still verify unit is inactive before release.
-        ev_pre = verify_unit_stop_evidence(backend.systemctl_path, unit_name)
-        released, release_err = ledger.release_after_verified_stop(
-            sandbox_id, evidence=ev_pre
-        )
+    if not outcome.unit_launched and outcome.submission_status == "not_sent":
+        # Popen failed before any launch request was sent to systemd-run.
+        released, release_err = ledger.abort_unsubmitted(sandbox_id)
         if released:
             cleanup_status = "not_started"
             cleanup_error = None
@@ -2866,29 +3409,50 @@ def run_sandbox(  # noqa: PLR0913, PLR0915
             ledger.mark_unconfirmed(sandbox_id, error=release_err)
             cleanup_status = "release_failed"
             cleanup_error = release_err
-    elif outcome.cleanup_confirmed and outcome.stop_evidence is not None:
-        released, release_err = ledger.release_after_verified_stop(
-            sandbox_id, evidence=outcome.stop_evidence
+    elif (
+        outcome.submission_status == "resolved"
+        and outcome.manager_acknowledged
+        and outcome.cgroup_path is not None
+        and outcome.cleanup_confirmed
+        and outcome.stop_evidence is not None
+    ):
+        ack_ok, ack_err = ledger.record_launch_acknowledged(
+            sandbox_id, cgroup_path=outcome.cgroup_path
         )
-        if released:
-            cleanup_status = "confirmed_inactive"
-            cleanup_error = None
-            _reset_failed_unit_best_effort(backend.systemctl_path, unit_name)
-        else:
+        if not ack_ok:
             ledger.mark_unconfirmed(
                 sandbox_id,
-                error=release_err,
+                error=ack_err,
                 cgroup_path=outcome.cgroup_path,
+                manager_acknowledged=False,
             )
             cleanup_status = "release_failed"
-            cleanup_error = release_err
+            cleanup_error = ack_err
+        else:
+            released, release_err = ledger.release_after_verified_stop(
+                sandbox_id, evidence=outcome.stop_evidence
+            )
+            if released:
+                cleanup_status = "confirmed_inactive"
+                cleanup_error = None
+                _reset_failed_unit_best_effort(backend.systemctl_path, unit_name)
+            else:
+                ledger.mark_unconfirmed(
+                    sandbox_id,
+                    error=release_err,
+                    cgroup_path=outcome.cgroup_path,
+                    manager_acknowledged=True,
+                )
+                cleanup_status = "release_failed"
+                cleanup_error = release_err
     else:
-        # Keep reservation whenever unit stop/cgroup absence is unconfirmed so
-        # subsequent runs cannot reuse potentially live capacity.
+        # Keep reservation whenever submission, manager ack, or exact cgroup stop is
+        # unconfirmed so subsequent runs cannot reuse potentially live capacity.
         ledger.mark_unconfirmed(
             sandbox_id,
             error=outcome.cleanup_error,
             cgroup_path=outcome.cgroup_path,
+            manager_acknowledged=outcome.manager_acknowledged,
         )
         cleanup_status = "unconfirmed_stop"
         cleanup_error = (
