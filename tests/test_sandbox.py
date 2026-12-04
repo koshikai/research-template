@@ -1689,3 +1689,74 @@ sandbox.run_sandbox(
             process.wait(timeout=3)
         if sandbox_id is not None and stage != "before_submit":
             ledger.reclaim(sandbox_id=sandbox_id, stop_first=True)
+
+
+@requires_kernel_sandbox
+def test_sandbox_refuses_unexpected_namespace_environment_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build = sbx_mod._build_bwrap_args
+
+    def add_synthetic_key(*args: Any, **kwargs: Any) -> list[str]:
+        command = build(*args, **kwargs)
+        insert_at = command.index("--remount-ro")
+        command[insert_at:insert_at] = ["--setenv", "SANDBOX_SYNTHETIC_UNEXPECTED", ""]
+        return command
+
+    monkeypatch.setattr(sbx_mod, "_build_bwrap_args", add_synthetic_key)
+    record_dir = tmp_path / "records"
+    result = run_sandbox(
+        ["/usr/bin/echo", "synthetic_payload_started"],
+        limits=_fast_limits(),
+        record_dir=record_dir,
+        admission_dir=tmp_path / "admission",
+    )
+    assert result.status == "refused" and not result.command_executed
+    assert not result.ok and result.stdout == ""
+    assert result.refusal_reason == "sandbox_per_run_environment_validation_failed"
+    assert result.results_path is not None
+    record = json.loads((record_dir / result.results_path).read_text())
+    assert record["refusal_reason"] == result.refusal_reason
+    assert not record["command_executed"]
+
+
+def test_failed_mark_submitting_releases_pre_launch_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = sbx_mod.SandboxBackendStatus(
+        available=True,
+        bwrap_path="/usr/bin/bwrap",
+        systemd_run_path="/usr/bin/systemd-run",
+        systemctl_path="/usr/bin/systemctl",
+        cgroup_v2=True,
+        systemd_user_ready=True,
+        live_verified=True,
+        reasons=[],
+    )
+    monkeypatch.setattr(sbx_mod, "probe_sandbox_backend", lambda *_, **__: backend)
+    monkeypatch.setattr(
+        SandboxAdmissionLedger,
+        "mark_submitting",
+        lambda *_: (False, "synthetic_submission_transition_failed"),
+    )
+
+    def unexpected_launch(*_: object, **__: object) -> None:
+        pytest.fail("the launch path must not run after the transition fails")
+
+    monkeypatch.setattr(sbx_mod, "_execute_systemd_bwrap", unexpected_launch)
+    admission = tmp_path / "admission"
+    ceilings = SandboxAggregateCeilings(max_concurrent_runs=1)
+    result = run_sandbox(
+        ["/usr/bin/true"],
+        limits=_fast_limits(),
+        record_enabled=False,
+        admission_dir=admission,
+        aggregate_ceilings=ceilings,
+    )
+    assert result.status == "refused" and not result.command_executed
+    assert result.refusal_reason == "synthetic_submission_transition_failed"
+    assert json.loads((admission / "active_runs.json").read_text()) == {}
+    assert not list((admission / "markers").iterdir())
+    assert SandboxAdmissionLedger(admission, ceilings=ceilings).acquire(
+        "replacement", _fast_limits()
+    )[0]

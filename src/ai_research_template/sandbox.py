@@ -92,7 +92,7 @@ import re, signal, subprocess
 from decimal import Decimal
 
 (marker, cpu, memory, tasks, runtime_us, scratch_bytes, inodes,
- nonce, systemctl, unit, *command) = sys.argv[1:]
+ nonce, systemctl, runtime_dir, unit, *command) = sys.argv[1:]
 try:
     fd = os.open(marker, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
 except OSError:
@@ -118,6 +118,7 @@ try:
     proc = subprocess.Popen(
         [systemctl, '--user', 'show', '--property=' + properties, unit],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'XDG_RUNTIME_DIR': runtime_dir},
     )
     try:
         raw = proc.stdout.read(4097)
@@ -166,7 +167,8 @@ if fd != 3:
     os.close(fd)
 else:
     os.set_inheritable(fd, True)
-os.execv(command[0], command)
+# bwrap's PID 1 can retain its initial environment in procfs despite --clearenv.
+os.execve(command[0], command, {'PATH': '/usr/bin:/bin'})
 """
 )
 
@@ -245,10 +247,28 @@ except (OSError, ValueError, KeyError, AttributeError):
     write_marker(3, f'ISOLATION_FAIL:{nonce}')
     sys.exit(99)
 
-write_marker(3, f'STARTED:{nonce}')
-os.close(3)
 environment = {'PATH': '/usr/bin:/bin', 'HOME': '/work', 'TMPDIR': '/tmp',
                'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+try:
+    # bwrap sets PWD from --chdir. It is stripped at payload exec.
+    allowed_keys = {key.encode('ascii') for key in environment} | {b'PWD'}
+    for entry in os.listdir('/proc'):
+        if not entry.isascii() or not entry.isdecimal():
+            continue
+        with open(f'/proc/{entry}/environ', 'rb') as stream:
+            raw_environment = stream.read(16385)
+        require(len(raw_environment) <= 16384)
+        for variable in raw_environment.split(bytes([0])):
+            if variable:
+                key, separator, value = variable.partition(b'=')
+                require(separator and key in allowed_keys)
+                require(key != b'PWD' or value == b'/work')
+except (OSError, ValueError):
+    write_marker(3, f'ENVIRONMENT_FAIL:{nonce}')
+    sys.exit(99)
+
+write_marker(3, f'STARTED:{nonce}')
+os.close(3)
 os.execvpe(command[0], command, environment)
 """
 )
@@ -875,6 +895,10 @@ def _build_systemd_command(  # noqa: PLR0913
     )
     assert backend.systemctl_path is not None
     exec_cmd = [
+        "/usr/bin/env",
+        "-i",
+        "PATH=/usr/bin:/bin",
+        "LC_ALL=C",
         "/usr/bin/python3",
         "-IBS",
         "-c",
@@ -888,6 +912,7 @@ def _build_systemd_command(  # noqa: PLR0913
         str(limits.scratch_inodes),
         start_nonce,
         backend.systemctl_path,
+        os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}",
         unit_name,
         *bwrap_cmd,
     ]
@@ -2734,6 +2759,7 @@ _RECORD_REASON_CODES = frozenset(
         "sandbox_per_unit_cgroup_or_scratch_validation_failed",
         "sandbox_per_run_mount_containment_validation_failed",
         "sandbox_per_run_isolation_validation_failed",
+        "sandbox_per_run_environment_validation_failed",
         "sandbox_bwrap_setup_or_marker_write_failed_before_exec",
         "sandbox_start_marker_unreadable",
         "sandbox_start_marker_missing",
@@ -3025,6 +3051,9 @@ def _classify_execution_outcome(  # noqa: PLR0911, PLR0913
                 False,
                 "sandbox_per_run_mount_containment_validation_failed",
             )
+
+    if f"ENVIRONMENT_FAIL:{start_nonce}" in marker_lines:
+        return "refused", False, "sandbox_per_run_environment_validation_failed"
 
     if isolation_fail_line in marker_lines:
         return "refused", False, "sandbox_per_run_isolation_validation_failed"
@@ -3398,6 +3427,7 @@ def run_sandbox(  # noqa: PLR0913, PLR0915
 
     marked_submitting, sub_mark_err = ledger.mark_submitting(sandbox_id)
     if not marked_submitting:
+        ledger.abort_pre_launch(sandbox_id)
         try:
             marker_path.unlink(missing_ok=True)
         except OSError:
