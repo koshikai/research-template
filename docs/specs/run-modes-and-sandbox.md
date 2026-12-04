@@ -71,24 +71,25 @@ MathKB JSONL 出力、読み取り専用モック MCP、Research Hub マニフ�
 
 ## 4. カーネル隔離型 Sandbox 契約（`sandbox.py`）
 
-### 4.1 設計原則
+### 4.1 コマンド実行前の隔離確認
 
-- 計画・レビュー・テスト・Lean 不要で、任意の 1 ローカル CLI コマンド（`argv`）を隔離実行できる。
-- dirty worktree でも実行可能だが、リポジトリ全体・`$HOME`・`.git/config` 等を自動マウントしない。明示指定された非秘密の通常ファイル（非シンボリックリンク・非ディレクトリ・非ソケット・非デバイス）のみを読み取り専用マウント（`/inputs/<name>`）する。
-- 最小 allowlist OS ランタイム（`/usr/bin`, `/usr/lib`, 任意 `/usr/lib64` およびシンボリックリンク。`/usr/local`, `/etc`, `/home`, `/run`, `/mnt`, `/var` は除外）と `bwrap --remount-ro /` によりルートを読み取り専用化する。無制限 tmpfs を作る `bwrap --dev /dev` は使用せず、読み取り専用 `/` 上の `/dev` に検証済みの最小文字デバイスノード（`/dev/null`, `/dev/zero`, `/dev/urandom`）と stdio シンボリックリンクのみを配置し、書き込み可能な通常ファイル領域は単一のカーネル強制 tmpfs（`TemporaryFileSystem=/dev/shm:size=...,nr_inodes=...` を `/work`, `/tmp`, `/dev/shm` の 3 箇所へ同一マウントとしてバインド、ホスト `/tmp` 入力と競合しない）のみに限定する。
-- `systemd-run --user --expand-environment=no` と `bwrap --clearenv` により、引数内 `$VAR` 展開・環境変数・資格情報・ホストソケット・FD の継承を遮断する。
-- 既定で外向き通信を遮断し（`bwrap --unshare-net` により独立 loopback のみ・経路ゼロ）、`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`、`SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register`、`LockPersonality=yes`、`RestrictRealtime=yes`、`SystemCallArchitectures=native` により不要なアドレスファミリ（`AF_VSOCK` 等）および `io_uring` 等の不要経路を削減する（ただしカーネル全 syscall に対する VM 級の完全隔離までは主張しない）。
-- 信頼済み事前プローブ（`probe_sandbox_backend(..., verify_live=True)`）は、実起動した transient unit 上でカーネル cgroup v2 実ファイル（`cpu.max`, `memory.max`, `memory.swap.max`, `pids.max`）、systemd ユニット属性（`RuntimeMaxUSec`, `KillMode`, `OOMPolicy`）、`/work`・`/tmp`・`/dev/shm` の単一上限付き tmpfs、`/`・`/dev`・`/proc` への 1 バイト書き込み拒否、`/proc/self/mountinfo` の `rw` マウント許可一覧、経路ゼロ、`AF_VSOCK` 拒否、および終了確認を実測検証する。
-- さらに各実行のペイロード起動前に、同一 transient unit 内の信頼済みラッパで当該 run の `cpu.max` / `memory.max` / `memory.swap.max` / `pids.max` と `/dev/shm` tmpfs オプションを検証し、`bwrap` 内でも `/proc/self/mountinfo` の `/` 読み取り専用および許可済み `rw` マウント集合（`/work`, `/tmp`, `/dev/shm`, `/proc`, `/dev/null`, `/dev/zero`, `/dev/urandom`）と tmpfs 上限を再確認する。その後 `set -eu` 下で run 固有ノンス付きの正の開始マーカーを専用 FD 3 へ書き込み（書き込み失敗時はペイロードを起動せず異常終了）、`exec 3>&-` で FD 3 を閉じてから `exec` する。systemd 失敗・cgroup 不一致・マウント不一致・bwrap 失敗は固定理由コードで `command_executed=false`（`status="refused"`）、開始有無が不確定な場合は `status="unknown"` とする（`command_executed=true` は `exec` 到達を意味し、実行成功 `ok=true` とは区別する）。なお `RuntimeMaxUSec` と `AF_VSOCK` / `io_uring` フィルタは事前プローブで検証する構成であり、毎実行の独立再確認までは行っていないため、厳格な任意コマンド本番合格は独立レビュー待ち・保留として扱う。
-- ホスト側 supervisor は stdout/stderr を上限 64 KiB で並行ドレイン・破棄し、大量出力による無制限バッファ増大を防ぐ。
-- 全 CLI 実行は永続するユーザー専用の総量制御台帳（`$XDG_STATE_HOME/ai-research-template/sandbox/admission` または `~/.local/state/ai-research-template/sandbox/admission`、非シンボリックリンク・同一 UID・`0700`、ファイルサイズ上限 64 KiB・最大 64 件）を共有し、起動前に `unit_name`・`boot_id`・`launch_state="reserved_pre_launch"` を記録する。初回初期化は `.ledger-initialized` で区別し、初期化後の `active_runs.json` 欠落・破損 JSON・非有限値（`NaN`/`Inf`）・ロック異常はすべて fail-closed で拒否する（欠落を空台帳とみなさない）。
-- 台帳解放は起動前中止（`abort_pre_launch`）と終了証拠検証付き解放（`release_after_verified_stop` + `StopEvidence`）に責務分離し、壊れた/欠けた証拠は拒否する。起動後の中断・監督異常（`supervisor_error`）・停止未確認（`unconfirmed_stop`）・再起動時は `acquire()` で自動回収せず枠を保持する。
-- 残留枠の回収は利用者向け明示 CLI `scripts/sandbox_run.py reclaim [--admission-dir ...] [--sandbox-id ...] [--dry-run] [--stop-first]` のみで行う。同一 `boot_id` で起動進捗が未確認（`reserved_pre_launch`）の場合や、`LoadState=not-found` / 空 `ControlGroup` のみの単発不在では回収しない（別 `boot_id` かつ `systemctl` 非活性確認、または同一ブートで `launch_state="launched"` かつ `LoadState="loaded"` の停止状態・cgroup 消滅/空確認が得られた場合にのみ回収する）。ユーザー単位 CLI 範囲の制御であり、共有デーモン/システム全体マネージャは変更しない。
-- オーバーヘッド計測は `run_sandbox` の外側の実壁時計（記録書き込み完了を含む完全コスト）で測定し、cold（個別値）と warm（中央値・p95）を分離報告する。
+Sandbox は、本人と管理下のエージェントが Linux 上でローカルコマンドを試すための機能である。計画やレビューを用意せずに `run` を呼び出せる。動作には cgroup v2、ユーザー用 systemd、bubblewrap、`/usr/bin/python3` が必要になる。
 
-### 4.2 資源上限と同時実行総量制御
+`systemd-run --user --expand-environment=no` で実行ごとに一時ユニットを作る。ユニット内で `RuntimeMaxUSec`、`KillMode`、`OOMPolicy`、`MemoryMax`、`MemorySwapMax`、`TasksMax`、`CPUQuotaPerSecUSec` の実効値を照合する。続けて、同じユニットの `cpu.max`、`memory.max`、`memory.swap.max`、`pids.max` と、`/dev/shm` の容量・inode 上限を読む。
 
-ホスト実測前提（論理 12 CPU、RAM 24034 MiB、cgroup v2 / systemd 259 / bubblewrap 0.11.1）に基づく保守的プロファイルと上限:
+bubblewrap 内ではコマンドの実行直前に次を確認する。
+
+- `/work`、`/tmp`、`/dev/shm` が同じ tmpfs を参照し、デバイス番号、inode 番号、容量と inode の上限が一致する。ルートは読み取り専用で、書き込み可能なマウントはその tmpfs の別名、`/proc`、`/dev/null`、`/dev/zero`、`/dev/urandom` に限る。
+- ネットワークインターフェースは loopback のみで、外向きの経路がない。IPv6 の loopback 宛て経路と拒否経路は許容する。`AF_VSOCK` と `AF_PACKET` のソケット生成は拒否され、`NoNewPrivs=1` と seccomp のフィルターモードを確認する。
+- ファイル記述子は標準入出力（0、1、2）と開始マーカー用の 3 だけに限る。開始マーカーを書けた場合に限り、3 を閉じてからコマンドを実行する。
+
+コマンドに渡す環境変数は `PATH`、`HOME`、`TMPDIR`、`LANG`、`LC_ALL` の固定値に限る。ホストのホームディレクトリ、リポジトリ、ソケットは自動でマウントしない。追加入力は利用者が指定した通常ファイルを `/inputs/<name>` へ読み取り専用でマウントする。入力の内容に秘密が含まれるかどうかは利用者が確認する。
+
+設定値が一致しないか、照合に必要な情報を読めない場合はコマンドを実行せず、固定理由コードを返す。監督プロセスが開始の有無を確定できない場合は `status="unknown"` を返す。`command_executed=true` は開始マーカーを通過したことを示す。成功には、終了コード 0 と停止確認も必要になる。
+
+`probe` は組み込みの合成コマンドだけを使い、同じ起動前検証と停止確認を試す。`run` は起動した各ユニットで上記の検証を行う。標準出力と標準エラーはそれぞれ最大 64 KiB を保持し、超えた分は読み捨てる。Git の取得と systemd マネージャーへの事前問い合わせは、各コマンドで標準出力と標準エラーを合わせて最大 16 KiB とし、時間も制限する。Git の HEAD と作業ツリー状態の取得には合わせて 2 秒の制限時間を設定する。
+
+### 4.2 資源上限と実行枠の回収
 
 | プロファイル | CPU 上限 | RAM 上限（Swap=0） | PID 上限 | 経過時間上限 | Scratch バイト上限 | Scratch inode 上限 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -96,18 +97,28 @@ MathKB JSONL 出力、読み取り専用モック MCP、Research Hub マニフ�
 | `standard` | 4 CPU（`400%`） | 8192 MiB | 128 | 1800 秒（30 分） | 1024 MiB | 16384 |
 | 単一実行上限 | 4 CPU | 8192 MiB | 256 | 1800 秒 | 1024 MiB | 32768 |
 
-- 同時実行総量制御（永続 `flock` 台帳 + 自動回収禁止 + 明示 `reclaim`）: 最大同時実行 4、合計 CPU 6.0、合計 RAM 10240 MiB、合計 Scratch 2048 MiB。超過・破損/欠落台帳・非有限値・ロック異常時はペイロード起動前に拒否する。
-- 全上限は exec 前の新規 transient cgroup v2（`CPUQuota`, `MemoryMax`, `MemorySwapMax=0`, `TasksMax`, `RuntimeMaxSec`, `TemporaryFileSystem=/dev/shm:size=...,nr_inodes=...`, `KillMode=control-group`, `OOMPolicy=kill`, `SendSIGKILL=yes`）で子孫プロセス全体へカーネル強制し、実行前ラッパで当該 unit の cgroup 実ファイルと `/dev/shm` tmpfs 設定、および `bwrap` 内の最終マウント構成を照合する。
-- 隔離バックエンドまたはいずれかの境界・上限が利用不可の場合は**起動前に安全拒否（fail-closed）**し、素の `subprocess` へフォールバックしない。
-- タイムアウトまたは親リーダー終了時に cgroup 全体（全子孫プロセス）を停止・回収し、停止証拠（`StopEvidence`）が確認できた場合にのみ総量台帳の枠を解放する（未確認・監督異常時は枠を保持して再利用を防ぐ）。
+CPU の指定は 1 パーセントポイント単位、時間の指定はマイクロ秒単位で切り捨てて systemd に渡す。同時実行の上限は 4 件で、割り当ての合計は CPU 6 コア、RAM 10240 MiB、作業領域 2048 MiB までとする。枠は `$XDG_STATE_HOME/ai-research-template/sandbox/admission` または `~/.local/state/ai-research-template/sandbox/admission` の台帳で管理する。台帳を初期化した後にファイルの欠落や破損を検出した場合は、新しい起動を拒否する。
 
-### 4.3 独立ベストエフォート記録と deny-by-default 秘匿
+監督プロセスは送信前にユニット名を台帳に置き、送信直前に `submitting`、ユニットと cgroup の対応を確認できた時点で `acknowledged` を記録する。通常終了と時間切れは区別して返す。起動後に停止を確認できない枠は台帳に残す。
 
-- `scripts/sandbox_run.py run` は `--no-record` 未指定時、永続ユーザー専用ディレクトリ（`$XDG_STATE_HOME/ai-research-template/sandbox/records` または `~/.local/state/ai-research-template/sandbox/records`, 非シンボリックリンク・`0700`）または `--record-dir` へベストエフォート最小メタデータを記録する（`--no-record` で記録無効化との比較対照を保持する）。
-- 既定・明示を問わず全記録出力先で 1 ファイル上限 16 KiB・出力先あたり最大 256 ファイルの上限を強制し、上限到達時や既存ファイル衝突時は既存ファイルを削除・上書きせず警告のみでスキップする。
-- 記録項目: `sandbox_id`, `run_mode="sandbox"`, `unit_name`, `started_utc`, `finished_utc`, `elapsed_ms`, 秘匿済みコマンド表現（`executable_basename` と `argc` のみ。生の引数文字列・cmdline・標準出力/エラー本文はメタデータへ永続化せず、拒否理由も固定理由コードのみとする）, 任意 Git 状態（上限時間付き、不能時は `unknown`/`missing`）, `status`, `cleanup_status`, `cleanup_error`, `returncode`, `timed_out`, 制限値, 境界内 `results_path`。
-- 記録・保存失敗は警告として分離し、実行成功を失敗と誤認せず、セキュリティ境界も迂回しない。一方で unit 停止未確認（`cleanup_status != "confirmed_inactive"`）や `unknown` 状態は成功（`ok=true`）とみなさない。
+残った枠は `scripts/sandbox_run.py reclaim` で確認する。`--dry-run` は回収候補を表示し、`--stop-first` は対象ユニットの停止も試す。個別の枠を指定するには `--sandbox-id`、台帳を指定するには `--admission-dir` を使う。
 
-### 4.4 記録 ON/OFF オーバーヘッド計測
+| 観測した状態 | 回収時の扱い |
+| --- | --- |
+| 同じブートで送信前に異常終了 | `reserved_pre_launch` の枠を保持する |
+| 送信開始後、応答確認前に異常終了 | ユニットと cgroup の対応を確認できるまで枠を保持する |
+| 応答確認後に異常終了 | 対応するユニットの停止と、cgroup の消滅または空を確認してから回収する |
+| マネージャーに接続できない、または cgroup が読めない | 枠を保持し、それぞれの理由を表示する |
+| 以前のブートに属する枠 | マネージャーがユニットの非活性を確認できた場合に回収する |
 
-- 同一の起動経路・隔離設定・ペイロードで `record_enabled=True` と `record_enabled=False` を比較し、cold（初回）と warm（反復サンプル）を分離してサンプル数・中央値・p95 を算出し、事前宣言目標（中央値差 50 ms 以内）と照合する。隔離バックエンド不在時は偽の成功を出さず拒否を報告する。
+### 4.3 記録と出力量の上限
+
+`run` は既定で `$XDG_STATE_HOME/ai-research-template/sandbox/records` または `~/.local/state/ai-research-template/sandbox/records` に JSON を保存する。`--record-dir` で保存先を指定し、`--no-record` で保存を省ける。保存先は同じ UID が所有する権限 `0700` のディレクトリとする。
+
+書き込み側は同じ保存先のロックを共有する。上限は 1 件 16 KiB、ディレクトリ全体で 256 ファイルかつ 4 MiB とする。既存の通常ファイルも総量に含め、上限まで数えた時点で走査を打ち切る。保存には Linux の `O_TMPFILE` を使う。上限到達、名前の衝突、保存先が対応していない場合は、既存ファイルに手を加えず警告を返す。
+
+拒否時に保存するのは識別子、時刻、経過時間、拒否状態、固定理由コードである。それ以外の記録では、コマンドの情報として実行ファイルのベース名と引数の個数を保存する。Git 状態は `--repo-dir` を指定した場合に取得する。実行結果とは別に、記録の成否を返す。
+
+### 4.4 記録あり・なしの所要時間
+
+`benchmark` は同じ Python プロセスから同じ隔離設定とコマンドを使い、記録ありと記録なしを繰り返し実行する。計測にはユニットの起動、停止確認、記録の書き込みが含まれる。バックエンドを確認した後の先行試行は `cold` の個別値、続く試行は `warm` の中央値と p95 として出力する。比較に必要な実行が拒否された場合は拒否理由を返し、所要時間の差は未計測とする。

@@ -62,18 +62,24 @@ uv run --locked python scripts/export_offline.py validate-hub \
   --manifest docs/examples/hub/manifest.json
 ```
 
-### 5. カーネル隔離 Sandbox 実行・プローブ・オーバーヘッド計測
+### 5. Sandbox でローカルコマンドを試す
+
+Linux のユーザー用 systemd、cgroup v2、bubblewrap が必要です。計画やレビューの作成は不要です。Sandbox はユニットごとに資源上限と隔離を照合し、確認できない場合はコマンドの実行を拒否します。[Sandbox の仕様](docs/specs/run-modes-and-sandbox.md#4-カーネル隔離型-sandbox-契約sandboxpy)
 
 ```bash
-# バックエンドおよび実測隔離チェック（bwrap + systemd-run --user cgroup v2）
+# 組み込みの合成コマンドで隔離を確認
 uv run --locked python scripts/sandbox_run.py probe
 
-# 計画・レビュー・テスト不要で単一ローカル CLI を隔離実行
-uv run --locked python scripts/sandbox_run.py run --profile quick -- /usr/bin/echo '$HOME'
+# 記録を残さずに 1 コマンド実行
+uv run --locked python scripts/sandbox_run.py run --no-record -- /usr/bin/echo '$HOME'
 
-# 記録 ON/OFF の同一条件エンドツーエンド計測（cold / warm 分離）
+# 停止を確認できる枠を表示
+uv run --locked python scripts/sandbox_run.py reclaim --dry-run
+
+# 同じ監督プロセスで記録あり・なしを各 20 回反復測定
+records=$(mktemp -d)
 uv run --locked python scripts/sandbox_run.py benchmark \
-  --record-dir /tmp/sandbox_bench_records --warm-samples 9 -- /usr/bin/true
+  --record-dir "$records" --warm-samples 20 -- /usr/bin/true
 ```
 
 ### 6. 不変 run / Sandbox 記録からの昇格計画ドラフト生成
