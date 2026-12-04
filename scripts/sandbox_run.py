@@ -134,10 +134,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run arbitrary local CLI commands inside a kernel-isolated Sandbox."
+        description="Run one local command after verifying its Sandbox limits."
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
-    sub.add_parser("probe", help="Probe and live-verify kernel isolation backend")
+    sub.add_parser("probe", help="Verify the backend with a built-in synthetic fixture")
 
     bench = sub.add_parser(
         "benchmark", help="Measure end-to-end record on/off overhead (same conditions)"

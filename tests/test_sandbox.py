@@ -17,7 +17,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1298,3 +1301,391 @@ def test_minimal_dev_bounded_dev_shm_proc_and_no_extra_rw_namespace(
     assert proc_reclaim.returncode == 0, proc_reclaim.stderr
     rec_json = json.loads(proc_reclaim.stdout)
     assert rec_json["ok"] is True and rec_json["kept_count"] == 0
+
+
+@requires_kernel_sandbox
+@pytest.mark.parametrize(
+    ("property_name", "effective_value"),
+    [
+        ("CPUQuota", "50%"),
+        ("MemoryMax", "64M"),
+        ("MemorySwapMax", "1M"),
+        ("TasksMax", "16"),
+        ("RuntimeMaxSec", "7500ms"),
+        ("KillMode", "mixed"),
+        ("OOMPolicy", "stop"),
+    ],
+)
+def test_each_unit_refuses_mismatched_manager_property(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    property_name: str,
+    effective_value: str,
+) -> None:
+    build = sbx_mod._build_systemd_command
+
+    def different_property(*args: Any, **kwargs: Any) -> list[str]:
+        prefix = f"--property={property_name}="
+        return [
+            f"{prefix}{effective_value}" if arg.startswith(prefix) else arg
+            for arg in build(*args, **kwargs)
+        ]
+
+    monkeypatch.setattr(sbx_mod, "_build_systemd_command", different_property)
+    result = run_sandbox(
+        ["/usr/bin/echo", "synthetic_payload_started"],
+        limits=_fast_limits(),
+        record_enabled=False,
+        admission_dir=tmp_path / "admission",
+    )
+    assert result.status == "refused"
+    assert not result.ok and not result.command_executed
+    assert result.stdout == ""
+    assert (
+        result.refusal_reason == "sandbox_per_unit_cgroup_or_scratch_validation_failed"
+    )
+
+
+@requires_kernel_sandbox
+@pytest.mark.parametrize(
+    ("fact", "reason"),
+    [
+        ("private_tmp", "sandbox_per_run_mount_containment_validation_failed"),
+        ("root_writable", "sandbox_per_run_mount_containment_validation_failed"),
+        ("network_unreadable", "sandbox_per_run_isolation_validation_failed"),
+        ("packet_not_filtered", "sandbox_per_run_isolation_validation_failed"),
+        ("unexpected_fd", "sandbox_per_run_isolation_validation_failed"),
+        ("marker_unwritable", "sandbox_bwrap_setup_or_marker_write_failed_before_exec"),
+    ],
+)
+def test_each_unit_refuses_unverified_final_namespace_or_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fact: str, reason: str
+) -> None:
+    if fact in {"private_tmp", "root_writable"}:
+        build_bwrap = sbx_mod._build_bwrap_args
+
+        def different_mount(*args: Any, **kwargs: Any) -> list[str]:
+            command = build_bwrap(*args, **kwargs)
+            if fact == "private_tmp":
+                idx = command.index("/tmp")
+                command[idx - 2 : idx + 1] = ["--tmpfs", "/tmp"]
+            else:
+                idx = command.index("--remount-ro")
+                del command[idx : idx + 2]
+            return command
+
+        monkeypatch.setattr(sbx_mod, "_build_bwrap_args", different_mount)
+    elif fact == "packet_not_filtered":
+        build_unit = sbx_mod._build_systemd_command
+
+        def permit_packet(*args: Any, **kwargs: Any) -> list[str]:
+            return [
+                f"{arg} AF_PACKET"
+                if arg.startswith("--property=RestrictAddressFamilies=")
+                else arg
+                for arg in build_unit(*args, **kwargs)
+            ]
+
+        monkeypatch.setattr(sbx_mod, "_build_systemd_command", permit_packet)
+    else:
+        script = sbx_mod._INNER_START_SCRIPT
+        if fact == "network_unreadable":
+            script = script.replace("/proc/net/route", "/proc/missing-fixture")
+        elif fact == "unexpected_fd":
+            script = script.replace(
+                "    inherited = set()",
+                (
+                    "    synthetic_fd = os.open('/dev/null', os.O_RDONLY)\n"
+                    "    inherited = set()"
+                ),
+            )
+        else:
+            script = script.replace(
+                "write_marker(3, f'STARTED:", "os.close(3)\nwrite_marker(3, f'STARTED:"
+            )
+        monkeypatch.setattr(sbx_mod, "_INNER_START_SCRIPT", script)
+
+    result = run_sandbox(
+        ["/usr/bin/echo", "synthetic_payload_started"],
+        limits=_fast_limits(),
+        record_enabled=True,
+        record_dir=tmp_path / "records",
+        admission_dir=tmp_path / "admission",
+    )
+    assert result.status == "refused"
+    assert not result.ok and not result.command_executed
+    assert result.stdout == ""
+    assert result.refusal_reason == reason
+    assert result.results_path is not None
+    record = json.loads((tmp_path / "records" / result.results_path).read_text())
+    assert record["refusal_reason"] == reason and not record["command_executed"]
+    assert "command" not in record and "cleanup_error" not in record
+
+
+@pytest.mark.parametrize("cap", ["files", "bytes"])
+def test_record_caps_serialize_writers_and_preserve_existing_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap: str
+) -> None:
+    record_dir = tmp_path / "records"
+    record_dir.mkdir(mode=0o700)
+    existing = record_dir / "foreign.txt"
+    existing.write_bytes(b"existing-data")
+    sample = sbx_mod.SandboxResult(
+        sandbox_id="unused",
+        run_mode="sandbox",
+        status="refused",
+        ok=False,
+        command_executed=False,
+        returncode=None,
+        timed_out=False,
+        elapsed_ms=0,
+        command_redacted={"argv": ["SYNTHETIC_SECRET"]},
+        limits={},
+        git_state={"path": "/synthetic/input"},
+        refusal_reason="PermissionError: /synthetic/secret",
+        cleanup_error="SYNTHETIC_CLEANUP_EXCEPTION",
+    )
+    max_files = 16
+    byte_cap = sbx_mod.MAX_RECORD_TOTAL_BYTES
+    if cap == "files":
+        max_files = 2
+    else:
+        # One minimal record with the fixture fits. Two minimal records do not.
+        byte_cap = 400
+        monkeypatch.setattr(sbx_mod, "MAX_RECORD_TOTAL_BYTES", byte_cap)
+    ready = threading.Barrier(8)
+
+    def writer(index: int) -> tuple[bool, str | None, str | None]:
+        ready.wait(timeout=5)
+        return _write_best_effort_record(
+            record_dir,
+            f"fixture-{index}",
+            sample,
+            "t0",
+            "t1",
+            max_record_files=max_files,
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(writer, range(8)))
+    assert sum(written for written, _, _ in outcomes) == 1
+    cap_reason = (
+        "sandbox_record_file_limit"
+        if cap == "files"
+        else "sandbox_record_total_bytes_limit"
+    )
+    assert all(
+        warning and cap_reason in warning for done, _, warning in outcomes if not done
+    )
+    files = list(record_dir.iterdir())
+    assert len(files) == 2 and sum(item.stat().st_size for item in files) <= byte_cap
+    assert existing.read_bytes() == b"existing-data"
+    payload = next(item for item in files if item != existing).read_text()
+    assert json.loads(payload)["refusal_reason"] == "sandbox_refused"
+    assert "SYNTHETIC_" not in payload and "/synthetic/" not in payload
+
+
+@pytest.mark.parametrize("target", ["git", "manager"])
+@pytest.mark.parametrize("failure", ["bytes", "time"])
+def test_preflight_capture_fails_closed_on_output_or_time_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, failure: str
+) -> None:
+    fixture = tmp_path / ("git" if target == "git" else "systemctl-fixture")
+    code = (
+        "import os; os.write(2, b'x' * 65536)"
+        if failure == "bytes"
+        else "import time; time.sleep(15)"
+    )
+    fixture.write_text(f"#!{sys.executable}\n{code}\n")
+    fixture.chmod(0o700)
+    started = time.monotonic()
+    if target == "git":
+        (tmp_path / ".git").mkdir()
+        monkeypatch.setenv(
+            "PATH", f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}"
+        )
+        state = sbx_mod.capture_git_state_bounded(tmp_path, timeout_sec=0.5)
+        assert state == {"status": "unknown", "git_commit": None, "git_dirty": None}
+        assert time.monotonic() - started < 2
+    else:
+        status = probe_sandbox_backend(
+            SandboxBackendConfig(systemctl_path=str(fixture)), verify_live=False
+        )
+        assert not status.available and not status.systemd_user_ready
+        assert "sandbox_systemd_manager_probe_failed" in status.reasons
+        assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_action"),
+    [
+        ("manager", "kept_manager_uncertain_same_boot"),
+        ("cgroup", "kept_cgroup_unreadable_same_boot"),
+    ],
+)
+def test_reclaim_keeps_acknowledged_slot_when_stop_evidence_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, expected_action: str
+) -> None:
+    cgroup_root = tmp_path / "cgroup"
+    unit = "ai-research-synthetic-stopped.service"
+    cgroup = f"/user.slice/app.slice/{unit}"
+    leaf = cgroup_root / cgroup.lstrip("/")
+    leaf.mkdir(parents=True)
+    (leaf / "cgroup.procs").touch()
+    events_file = leaf / "cgroup.events"
+    events_file.write_text("populated 0\n")
+    admission = tmp_path / "admission"
+    ledger = SandboxAdmissionLedger(
+        admission,
+        ceilings=SandboxAggregateCeilings(max_concurrent_runs=1),
+        systemctl_path="/usr/bin/systemctl",
+        cgroup_root=cgroup_root,
+    )
+    assert ledger.acquire("synthetic", _fast_limits(), unit_name=unit)[0]
+    assert ledger.mark_submitting("synthetic")[0]
+    assert ledger.record_launch_acknowledged("synthetic", cgroup_path=cgroup)[0]
+    assert ledger.mark_unconfirmed("synthetic", error="synthetic_interruption")[0]
+
+    stopped_info = {
+        "LoadState": "loaded",
+        "ActiveState": "inactive",
+        "SubState": "dead",
+        "TasksCurrent": "0",
+        "ControlGroup": cgroup,
+    }
+    with monkeypatch.context() as blocked:
+        blocked.setattr(sbx_mod, "inspect_unit_state", lambda *_: stopped_info)
+        if failure == "manager":
+            blocked.setattr(
+                sbx_mod, "inspect_unit_state", lambda *_: {"_error": "offline"}
+            )
+        else:
+            open_path = Path.open
+
+            def unreadable(path: Path, *args: Any, **kwargs: Any) -> Any:
+                if path == events_file:
+                    raise PermissionError("synthetic cgroup unreadable")
+                return open_path(path, *args, **kwargs)
+
+            blocked.setattr(Path, "open", unreadable)
+        report = ledger.reclaim()
+        assert report.ok and report.kept_count == 1 and report.reclaimed_count == 0
+        assert report.entries[0].action == expected_action
+        assert not ledger.acquire("next", _fast_limits())[0]
+
+    monkeypatch.setattr(sbx_mod, "inspect_unit_state", lambda *_: stopped_info)
+    monkeypatch.setattr(sbx_mod, "_reset_failed_unit_best_effort", lambda *_: None)
+    preview = ledger.reclaim(dry_run=True)
+    assert preview.entries[0].action == "reclaimable_verified_stop"
+    assert not ledger.acquire("next", _fast_limits())[0]
+    assert ledger.reclaim().entries[0].action == "reclaimed_verified_stop"
+    assert ledger.acquire("next", _fast_limits())[0]
+
+
+@requires_kernel_sandbox
+@pytest.mark.parametrize(
+    ("stage", "retained_action"),
+    [
+        ("before_submit", "kept_unconfirmed_launch_same_boot"),
+        ("submitted_before_ack", "kept_no_positive_stop_evidence_same_boot"),
+        ("after_ack", "kept_no_positive_stop_evidence_same_boot"),
+    ],
+)
+def test_killed_supervisor_holds_capacity_until_verified_stop(
+    tmp_path: Path, stage: str, retained_action: str
+) -> None:
+    assert BACKEND_STATUS.systemctl_path is not None
+    admission = tmp_path / "admission"
+    child_code = """
+import sys, time
+from pathlib import Path
+from ai_research_template import sandbox
+
+admission, stage = Path(sys.argv[1]), sys.argv[2]
+assert sandbox.probe_sandbox_backend(verify_live=True).available
+if stage == 'before_submit':
+    def pause_before_marker(*_):
+        (admission / 'fixture-ready').touch()
+        time.sleep(15)
+    sandbox._create_run_marker_file = pause_before_marker
+elif stage == 'submitted_before_ack':
+    sandbox._OUTER_PREEXEC_SCRIPT = sandbox._OUTER_PREEXEC_SCRIPT.replace(
+        "    write_marker(fd, f'MANAGER_ACK:", (
+            "    import time; time.sleep(15)\\n"
+            "    write_marker(fd, f'MANAGER_ACK:"
+        )
+    )
+sandbox.run_sandbox(
+    ['/usr/bin/sleep', '15'],
+    limits=sandbox.SandboxLimits(
+        cpu_cores=1, memory_mib=128, pids=32, timeout_sec=12,
+        scratch_mib=8, scratch_inodes=128,
+    ),
+    record_enabled=False, admission_dir=admission,
+    aggregate_ceilings=sandbox.SandboxAggregateCeilings(max_concurrent_runs=1),
+)
+"""
+    process = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(admission), stage],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    ledger = SandboxAdmissionLedger(
+        admission,
+        ceilings=SandboxAggregateCeilings(max_concurrent_runs=1),
+        systemctl_path=BACKEND_STATUS.systemctl_path,
+    )
+    state_file = admission / "active_runs.json"
+    expected_state = {
+        "before_submit": "reserved_pre_launch",
+        "submitted_before_ack": "submitting",
+        "after_ack": "acknowledged",
+    }[stage]
+    sandbox_id: str | None = None
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and process.poll() is None:
+            if state_file.is_file():
+                entries = json.loads(state_file.read_text())
+                if entries:
+                    sandbox_id, state = next(iter(entries.items()))
+                    unit = state["unit_name"]
+                    if state["launch_state"] == expected_state:
+                        if stage == "before_submit":
+                            if (admission / "fixture-ready").exists():
+                                break
+                        else:
+                            properties = inspect_unit_state(
+                                BACKEND_STATUS.systemctl_path, unit
+                            )
+                            if properties.get(
+                                "ActiveState"
+                            ) == "active" and properties.get("ControlGroup"):
+                                break
+            time.sleep(0.025)
+        else:
+            pytest.fail(f"synthetic supervisor did not reach {stage}")
+        assert sandbox_id is not None
+        process.kill()
+        assert process.wait(timeout=3) == -9
+        assert not ledger.acquire("replacement", _fast_limits())[0]
+
+        retained = ledger.reclaim(sandbox_id=sandbox_id)
+        assert (
+            retained.ok and retained.reclaimed_count == 0 and retained.kept_count == 1
+        )
+        assert retained.entries[0].action == retained_action
+        assert retained.entries[0].launch_state == expected_state
+        assert not ledger.acquire("replacement", _fast_limits())[0]
+        if stage != "before_submit":
+            released = ledger.reclaim(sandbox_id=sandbox_id, stop_first=True)
+            assert released.ok and released.reclaimed_count == 1
+            assert released.entries[0].action == "reclaimed_verified_stop"
+            assert ledger.acquire("replacement", _fast_limits())[0]
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+        if sandbox_id is not None and stage != "before_submit":
+            ledger.reclaim(sandbox_id=sandbox_id, stop_first=True)

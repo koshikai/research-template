@@ -1,42 +1,12 @@
-"""Kernel-backed isolated Sandbox runner with fail-closed limits and redaction.
+"""Local Linux Sandbox execution with per-unit verification and bounded recording.
 
-Security & resource boundary summary:
-- Launches a single local CLI argv inside ``systemd-run --user`` transient
-  cgroup v2 service (``--expand-environment=no``) + ``bwrap`` namespaces (user, pid,
-  net, ipc, uts, cgroup) with ``--disable-userns``, ``--die-with-parent``,
-  ``--new-session``, ``--clearenv``, and ``--remount-ro /``.
-- Allowlisted minimal read-only OS runtime (``/usr/bin``, ``/usr/lib``, optional
-  ``/usr/lib64`` + symlinks; excludes ``/usr/local``, ``/etc``, ``/home``, ``/run``,
-  ``/mnt``, ``/var``).
-- Omits ``bwrap --dev /dev`` (which creates an unconstrained tmpfs); ``/dev`` is a
-  read-only directory on ``/`` exposing only validated individual safe character
-  device nodes (``/dev/null``, ``/dev/zero``, ``/dev/urandom``) plus stdio symlinks
-  and ``/dev/shm`` bound to the same bounded scratch tmpfs as ``/work`` and ``/tmp``.
-- Explicit nonsecret regular non-symlink input files only (no bind-mounted host
-  directories, sockets, FIFOs, or devices).
-- Kernel-enforced limits across all descendants:
-  ``CPUQuota``, ``MemoryMax``, ``MemorySwapMax=0``, ``TasksMax``, ``RuntimeMaxSec``,
-  ``TemporaryFileSystem=/dev/shm:size=...,nr_inodes=...`` (single accounted writable
-  scratch FS bound to ``/work``, ``/tmp``, and ``/dev/shm`` without clobbering host
-  ``/tmp`` inputs), ``RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK``,
-  ``LockPersonality=yes``, ``RestrictRealtime=yes``,
-  ``SystemCallArchitectures=native``, ``KillMode=control-group``, ``OOMPolicy=kill``,
-  ``SendSIGKILL=yes``.
-- Trusted pre-exec backend probe verifies live per-unit kernel cgroup v2 files
-  (``cpu.max``, ``memory.max``, ``memory.swap.max``, ``pids.max``), systemd unit
-  properties (``RuntimeMaxUSec``, ``KillMode``, ``OOMPolicy``), bounded scratch
-  tmpfs, minimal read-only ``/dev`` and ``/``, ``/proc/self/mountinfo`` rw allowlist,
-  network isolation, and address-family seccomp filter.
-- Per-run pre-exec wrapper validates actual unit cgroup v2 files and bounded
-  ``/dev/shm`` tmpfs before invoking ``bwrap``, and emits a per-run positive start
-  marker right before ``exec`` of the payload (closing the marker FD before payload
-  execution). Fails closed (``command_executed=False``) on setup/cgroup/systemd
-  failure and marks ``unknown`` when outcome is uncertain.
-- Bounded concurrent supervisor drain caps host stdout/stderr memory at 64 KiB.
-- Shared per-user aggregate admission ledger (non-symlink, same-UID, mode 0700)
-  records unit identity before launch, refuses on malformed state or lock failures,
-  prunes stale supervisors only after verified named unit/cgroup inactivity, and
-  retains reservations whenever unit stop/cgroup absence is unconfirmed.
+A transient systemd user service supplies cgroup limits and a dedicated scratch
+tmpfs. A trusted wrapper checks the actual manager properties and kernel cgroup.
+Inside bubblewrap, a second wrapper verifies the final mounts, network, process
+restrictions and descriptors before marking and executing the payload.
+
+Output capture and record storage are bounded. The shared admission ledger keeps
+uncertain reservations until explicit reclaim obtains positive stop evidence.
 """
 
 from __future__ import annotations
@@ -47,14 +17,18 @@ import json
 import math
 import os
 import re
+import selectors
 import shutil
+import signal
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import IO, Any
 from uuid import uuid4
@@ -71,9 +45,10 @@ MAX_TIMEOUT_SEC = 1800.0
 MAX_SCRATCH_MIB = 1024
 MAX_SCRATCH_INODES = 32768
 MAX_OUTPUT_CAPTURE_BYTES = 65536
-MAX_RESULTS_PATH_CHARS = 240
 MAX_RECORD_BYTES = 16384
 MAX_RECORD_FILES_PER_DIR = 256
+MAX_RECORD_TOTAL_BYTES = MAX_RECORD_FILES_PER_DIR * MAX_RECORD_BYTES
+MAX_PREFLIGHT_OUTPUT_BYTES = 16 * 1024
 MAX_LEDGER_ENTRIES = 64
 MAX_LEDGER_FILE_BYTES = 65536
 SCRATCH_HOST_MOUNTPOINT = "/dev/shm"
@@ -89,143 +64,193 @@ EXCLUDED_DEVICE_PATHS: tuple[str, ...] = (
     "/dev/mem",
 )
 
+# Trusted Python entry points for the transient unit and the final mount namespace.
+# Run with -IBS so user site packages, PYTHON* variables and .pyc writes are disabled.
+_PREEXEC_COMMON = r"""
+import os, sys
+from pathlib import Path
+
+def require(condition):
+    if not condition:
+        raise ValueError
+
+def read_text(path, limit=65536):
+    with open(path, 'rb') as stream:
+        data = stream.read(limit + 1)
+    require(len(data) <= limit)
+    return data.decode('ascii')
+
+def write_marker(fd, text):
+    data = (text + '\n').encode('ascii')
+    require(os.write(fd, data) == len(data))
+"""
+
 _OUTER_PREEXEC_SCRIPT = (
-    "set -eu\n"
-    'marker="$1"; exp_cpu_pct="$2"; exp_mem="$3"; exp_pids="$4"; '
-    'exp_scratch_k="$5"; exp_inodes="$6"; nonce="$7"; '
-    'systemctl_bin="$8"; unit_name="$9"\n'
-    "shift 9\n"
-    'cg_path=""\n'
-    "while IFS= read -r line; do\n"
-    '  case "$line" in 0::*) cg_path="${line#0::}" ;; esac\n'
-    "done < /proc/self/cgroup\n"
-    'if [ -z "$cg_path" ]; then\n'
-    '  printf \'CGROUP_FAIL:%s:missing_cgroup_path\\n\' "$nonce" > "$marker"\n'
-    "  exit 97\n"
-    "fi\n"
-    'case "$cg_path" in\n'
-    '  /*"/$unit_name") ;;\n'
-    '  *) printf \'CGROUP_FAIL:%s:unexpected_cgroup_leaf\\n\' "$nonce" > "$marker"; '
-    "exit 97 ;;\n"
-    "esac\n"
-    'mgr_load=""; mgr_cg=""\n'
-    'if mgr_out="$("$systemctl_bin" --user show '
-    '--property=LoadState,ControlGroup "$unit_name" 2>/dev/null)"; then\n'
-    "  while IFS='=' read -r mk mv; do\n"
-    '    case "$mk" in\n'
-    '      LoadState) mgr_load="$mv" ;;\n'
-    '      ControlGroup) mgr_cg="$mv" ;;\n'
-    "    esac\n"
-    "  done <<EOF\n"
-    "$mgr_out\n"
-    "EOF\n"
-    "fi\n"
-    'if [ "$mgr_load" != "loaded" ] || [ "$mgr_cg" != "$cg_path" ]; then\n'
-    '  printf \'CGROUP_FAIL:%s:manager_ack_mismatch\\n\' "$nonce" > "$marker"\n'
-    "  exit 97\n"
-    "fi\n"
-    'printf \'MANAGER_ACK:%s:%s\\n\' "$nonce" "$cg_path" > "$marker"\n'
-    'printf \'CGROUP_PATH:%s:%s\\n\' "$nonce" "$cg_path" >> "$marker"\n'
-    'cg_dir="/sys/fs/cgroup${cg_path}"\n'
-    'if [ ! -r "${cg_dir}/cpu.max" ] || [ ! -r "${cg_dir}/memory.max" ] '
-    '|| [ ! -r "${cg_dir}/memory.swap.max" ] || [ ! -r "${cg_dir}/pids.max" ]; then\n'
-    '  printf \'CGROUP_FAIL:%s:unreadable_cgroup_files\\n\' "$nonce" >> "$marker"\n'
-    "  exit 97\n"
-    "fi\n"
-    'read -r cpu_quota cpu_period < "${cg_dir}/cpu.max"\n'
-    'read -r mem_max < "${cg_dir}/memory.max"\n'
-    'read -r swap_max < "${cg_dir}/memory.swap.max"\n'
-    'read -r pids_max < "${cg_dir}/pids.max"\n'
-    'case "$cpu_quota" in ""|*[!0-9]*) '
-    'printf \'CGROUP_FAIL:%s:invalid_cpu_quota=%s\\n\' "$nonce" "$cpu_quota" '
-    '>> "$marker"; exit 97 ;; esac\n'
-    'case "$cpu_period" in ""|0|*[!0-9]*) '
-    'printf \'CGROUP_FAIL:%s:invalid_cpu_period=%s\\n\' "$nonce" "$cpu_period" '
-    '>> "$marker"; exit 97 ;; esac\n'
-    'if [ "$((cpu_quota * 100))" -ne "$((exp_cpu_pct * cpu_period))" ]; then\n'
-    "  printf 'CGROUP_FAIL:%s:cpu_max=%s_%s_expected_pct=%s\\n' "
-    '"$nonce" "$cpu_quota" "$cpu_period" "$exp_cpu_pct" >> "$marker"\n'
-    "  exit 97\n"
-    "fi\n"
-    'if [ "$mem_max" != "$exp_mem" ]; then\n'
-    "  printf 'CGROUP_FAIL:%s:memory_max=%s_expected=%s\\n' "
-    '"$nonce" "$mem_max" "$exp_mem" >> "$marker"\n'
-    "  exit 97\n"
-    "fi\n"
-    'if [ "$swap_max" != "0" ]; then\n'
-    "  printf 'CGROUP_FAIL:%s:memory_swap_max=%s_expected=0\\n' "
-    '"$nonce" "$swap_max" >> "$marker"\n'
-    "  exit 97\n"
-    "fi\n"
-    'if [ "$pids_max" != "$exp_pids" ]; then\n'
-    "  printf 'CGROUP_FAIL:%s:pids_max=%s_expected=%s\\n' "
-    '"$nonce" "$pids_max" "$exp_pids" >> "$marker"\n'
-    "  exit 97\n"
-    "fi\n"
-    'shm_line=""\n'
-    "while IFS= read -r mline; do\n"
-    '  case "$mline" in *" /dev/shm "*) shm_line="$mline" ;; esac\n'
-    "done < /proc/self/mountinfo\n"
-    'case "$shm_line" in\n'
-    '  *" - tmpfs "*) ;;\n'
-    '  *) printf \'CGROUP_FAIL:%s:scratch_not_tmpfs\\n\' "$nonce" >> "$marker"; '
-    "exit 97 ;;\n"
-    "esac\n"
-    'super_opts="${shm_line##* }"\n'
-    'case ",$super_opts," in\n'
-    '  *",size=${exp_scratch_k}k,"*) ;;\n'
-    '  *) printf \'CGROUP_FAIL:%s:scratch_size_mismatch\\n\' "$nonce" >> "$marker"; '
-    "exit 97 ;;\n"
-    "esac\n"
-    'case ",$super_opts," in\n'
-    '  *",nr_inodes=${exp_inodes},"*) ;;\n'
-    '  *) printf \'CGROUP_FAIL:%s:scratch_inodes_mismatch\\n\' "$nonce" >> "$marker"; '
-    "exit 97 ;;\n"
-    "esac\n"
-    'printf \'CGROUP_OK:%s\\n\' "$nonce" >> "$marker"\n'
-    'exec 3>>"$marker"\n'
-    'exec "$@"\n'
+    _PREEXEC_COMMON
+    + """
+import re, signal, subprocess
+from decimal import Decimal
+
+(marker, cpu, memory, tasks, runtime_us, scratch_bytes, inodes,
+ nonce, systemctl, unit, *command) = sys.argv[1:]
+try:
+    fd = os.open(marker, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+except OSError:
+    sys.exit(96)
+
+def query_timeout(*_):
+    raise TimeoutError
+
+try:
+    # Bound the manager query even if its output never reaches EOF.
+    signal.signal(signal.SIGALRM, query_timeout)
+    signal.alarm(2)
+    cg, = (line[3:] for line in read_text('/proc/self/cgroup').splitlines()
+           if line.startswith('0::'))
+    parts = Path(cg).parts
+    require(cg.startswith('/') and len(cg) <= 512 and len(parts) >= 3
+            and parts[-1] == unit and '..' not in parts)
+    expected = dict(
+        LoadState='loaded', ControlGroup=cg, KillMode='control-group', OOMPolicy='kill',
+        MemoryMax=memory, MemorySwapMax='0', TasksMax=tasks,
+    )
+    properties = ','.join((*expected, 'RuntimeMaxUSec', 'CPUQuotaPerSecUSec'))
+    proc = subprocess.Popen(
+        [systemctl, '--user', 'show', '--property=' + properties, unit],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    try:
+        raw = proc.stdout.read(4097)
+        require(len(raw) <= 4096 and proc.wait() == 0)
+    finally:
+        signal.alarm(0)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=0.2)
+        proc.stdout.close()
+    lines = raw.decode('ascii').splitlines()
+    actual = dict(line.split('=', 1) for line in lines)
+    require(actual.get('LoadState') == 'loaded' and actual.get('ControlGroup') == cg)
+    write_marker(fd, f'MANAGER_ACK:{nonce}:{cg}')
+    require(len(lines) == len(actual) == len(expected) + 2)
+    require(all(actual.get(k) == v for k, v in expected.items()))
+
+    def microseconds(text):
+        # systemctl formats exact durations using units, e.g. 1min 510ms.
+        require(re.fullmatch(r'(?:[0-9]+(?:[.][0-9]+)?(?:h|min|s|ms|us) ?)+', text))
+        units = {'h': 3600000000, 'min': 60000000, 's': 1000000, 'ms': 1000, 'us': 1}
+        return sum(Decimal(value) * units[unit] for value, unit in
+                   re.findall(r'([0-9.]+)(h|min|ms|us|s)', text))
+
+    require(microseconds(actual['RuntimeMaxUSec']) == int(runtime_us))
+    require(microseconds(actual['CPUQuotaPerSecUSec']) == int(cpu) * 10000)
+    root = '/sys/fs/cgroup' + cg
+    quota, period = map(int, read_text(root + '/cpu.max', 128).split())
+    require(period > 0 and quota * 100 == int(cpu) * period)
+    cgroup_limits = {
+        'memory.max': memory, 'memory.swap.max': '0', 'pids.max': tasks,
+    }
+    for name, value in cgroup_limits.items():
+        require(read_text(root + '/' + name, 128).strip() == value)
+    shm = os.statvfs('/dev/shm')
+    require(shm.f_blocks * shm.f_frsize == int(scratch_bytes))
+    require(shm.f_files == int(inodes))
+    write_marker(fd, f'CGROUP_OK:{nonce}')
+except (OSError, ValueError, KeyError, ArithmeticError, subprocess.SubprocessError):
+    signal.alarm(0)
+    write_marker(fd, f'CGROUP_FAIL:{nonce}:unit_limits_unverified')
+    sys.exit(97)
+
+if fd != 3:
+    os.dup2(fd, 3)
+    os.close(fd)
+else:
+    os.set_inheritable(fd, True)
+os.execv(command[0], command)
+"""
 )
 
 _INNER_START_SCRIPT = (
-    "set -eu\n"
-    'nonce="$1"; exp_scratch_k="$2"; exp_inodes="$3"\n'
-    "shift 3\n"
-    "root_ro=0\n"
-    "scratch_ok=0\n"
-    "while IFS=' ' read -r _id _pid _maj _root mp opts rest; do\n"
-    '  if [ "$mp" = "/" ]; then\n'
-    '    case ",$opts," in *,ro,*) root_ro=1 ;; esac\n'
-    "  fi\n"
-    '  case ",$opts," in\n'
-    "    *,rw,*)\n"
-    '      case "$mp" in\n'
-    "        /work|/tmp|/dev/shm)\n"
-    '          super_opts="${rest##* }"\n'
-    '          case "$rest" in *" - tmpfs "*) ;; *) '
-    "printf 'MOUNT_FAIL:%s:scratch_not_tmpfs\\n' \"$nonce\" >&3; exit 98 ;; esac\n"
-    '          case ",$super_opts," in *",size=${exp_scratch_k}k,"*) ;; *) '
-    "printf 'MOUNT_FAIL:%s:scratch_size\\n' \"$nonce\" >&3; exit 98 ;; esac\n"
-    '          case ",$super_opts," in *",nr_inodes=${exp_inodes},"*) ;; *) '
-    "printf 'MOUNT_FAIL:%s:scratch_inodes\\n' \"$nonce\" >&3; exit 98 ;; esac\n"
-    "          scratch_ok=$((scratch_ok + 1))\n"
-    "          ;;\n"
-    "        /proc|/dev/null|/dev/zero|/dev/urandom) ;;\n"
-    "        *)\n"
-    "          printf 'MOUNT_FAIL:%s:unexpected_rw_mount\\n' \"$nonce\" >&3\n"
-    "          exit 98\n"
-    "          ;;\n"
-    "      esac\n"
-    "      ;;\n"
-    "  esac\n"
-    "done < /proc/self/mountinfo\n"
-    'if [ "$root_ro" -ne 1 ] || [ "$scratch_ok" -ne 3 ]; then\n'
-    "  printf 'MOUNT_FAIL:%s:incomplete_mount_check\\n' \"$nonce\" >&3\n"
-    "  exit 98\n"
-    "fi\n"
-    "printf 'STARTED:%s\\n' \"$nonce\" >&3\n"
-    "exec 3>&-\n"
-    'exec "$@"\n'
+    _PREEXEC_COMMON
+    + """
+import errno, socket
+
+nonce, scratch_bytes, inodes, *command = sys.argv[1:]
+aliases = {'/work', '/tmp', '/dev/shm'}
+try:
+    roots = []
+    scratch_mounts = []
+    allowed_rw = aliases | {'/proc', '/dev/null', '/dev/zero', '/dev/urandom'}
+    for line in read_text('/proc/self/mountinfo').splitlines():
+        before, after = line.split(' - ', 1)
+        _, _, _, _, mount, opts, *_ = before.split()
+        flags = opts.split(',')
+        if mount == '/':
+            roots.append(flags)
+        if 'rw' in flags:
+            require(mount in allowed_rw)
+        if mount in aliases:
+            require('rw' in flags and after.split()[0] == 'tmpfs')
+            scratch_mounts.append(mount)
+    require(len(roots) == 1 and 'ro' in roots[0])
+    require(len(scratch_mounts) == len(aliases) and set(scratch_mounts) == aliases)
+    stats = [os.stat(path) for path in aliases]
+    require(len({(info.st_dev, info.st_ino) for info in stats}) == 1)
+    for path in aliases:
+        fs = os.statvfs(path)
+        require(fs.f_blocks * fs.f_frsize == int(scratch_bytes))
+        require(fs.f_files == int(inodes))
+except (OSError, ValueError, IndexError):
+    write_marker(3, f'MOUNT_FAIL:{nonce}:mount_limits_unverified')
+    sys.exit(98)
+
+try:
+    status_lines = read_text('/proc/self/status').splitlines()
+    status = dict(line.split(':', 1) for line in status_lines)
+    require(status['NoNewPrivs'].strip() == '1' and status['Seccomp'].strip() == '2')
+    require([name for _, name in socket.if_nameindex()] == ['lo'])
+    v4 = read_text('/proc/net/route').splitlines()
+    require(len(v4) == 1 and v4[0].startswith('Iface'))
+    # Linux exposes the ::1 local route and reject entries even on an isolated loopback.
+    for route in read_text('/proc/net/ipv6_route').splitlines():
+        fields = route.split()
+        destination, prefix, source, src_prefix, gateway, _, _, _, flags, iface = fields
+        require(iface == 'lo' and not int(gateway, 16) and not int(source, 16)
+                and src_prefix == '00')
+        reject_default = (
+            not int(destination, 16) and prefix == '00' and int(flags, 16) & 0x200
+        )
+        loopback_local = int(destination, 16) == 1 and prefix == '80'
+        require(reject_default or loopback_local)
+    blocked = (
+        (socket.AF_VSOCK, socket.SOCK_STREAM), (socket.AF_PACKET, socket.SOCK_RAW),
+    )
+    for family, kind in blocked:
+        try:
+            with socket.socket(family, kind):
+                raise ValueError
+        except OSError as exc:
+            require(exc.errno == errno.EAFNOSUPPORT)
+    inherited = set()
+    for item in os.listdir('/proc/self/fd'):
+        try:
+            os.fstat(int(item))
+        except OSError as exc:
+            if exc.errno == errno.EBADF:  # listdir has already closed its own fd
+                continue
+            raise
+        inherited.add(int(item))
+    require(inherited == {0, 1, 2, 3})
+except (OSError, ValueError, KeyError, AttributeError):
+    write_marker(3, f'ISOLATION_FAIL:{nonce}')
+    sys.exit(99)
+
+write_marker(3, f'STARTED:{nonce}')
+os.close(3)
+environment = {'PATH': '/usr/bin:/bin', 'HOME': '/work', 'TMPDIR': '/tmp',
+               'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+os.execvpe(command[0], command, environment)
+"""
 )
 
 DEFAULT_AGGREGATE_MAX_RUNS = 4
@@ -471,40 +496,98 @@ def redact_command(argv: Sequence[str]) -> dict[str, Any]:
     }
 
 
+def _capture_bounded(
+    command: list[str],
+    *,
+    timeout_sec: float,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Capture both pipes within one byte budget and one wall-clock deadline."""
+    deadline = time.monotonic() + timeout_sec
+    proc = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    stdout, stderr = bytearray(), bytearray()
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ, stdout)
+            selector.register(proc.stderr, selectors.EVENT_READ, stderr)
+            remaining = MAX_PREFLIGHT_OUTPUT_BYTES
+            while selector.get_map():
+                available = selector.select(max(0.0, deadline - time.monotonic()))
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(command, timeout_sec)
+                for key, _ in available:
+                    chunk = os.read(key.fd, min(4096, remaining + 1))
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise OSError("sandbox_preflight_output_limit")
+                    key.data.extend(chunk)
+        returncode = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    finally:
+        proc.stdout.close()
+        proc.stderr.close()
+    return subprocess.CompletedProcess(
+        command,
+        returncode,
+        stdout.decode(errors="replace"),
+        stderr.decode(errors="replace"),
+    )
+
+
 def capture_git_state_bounded(
     repo_dir: Path | str | None, *, timeout_sec: float = 2.0
 ) -> dict[str, Any]:
-    """Capture optional Git commit/dirty state with a strict bounded timeout."""
+    """Capture optional Git commit/dirty state with bounded time and output."""
+    missing = {"status": "missing", "git_commit": None, "git_dirty": None}
+    unknown = {**missing, "status": "unknown"}
     if repo_dir is None:
-        return {"status": "missing", "git_commit": None, "git_dirty": None}
+        return missing
     root = Path(repo_dir)
     if not (root / ".git").exists():
-        return {"status": "missing", "git_commit": None, "git_dirty": None}
+        return missing
+    deadline = time.monotonic() + timeout_sec
+    command = ["git", "-C", str(root), "-c", "core.fsmonitor=false"]
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     try:
-        commit = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
+        commit = _capture_bounded(
+            [*command, "rev-parse", "HEAD"], timeout_sec=timeout_sec, env=env
         )
-        status = subprocess.run(
-            ["git", "-C", str(root), "status", "--porcelain"],
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
+        status = _capture_bounded(
+            [*command, "status", "--porcelain=v1"],
+            timeout_sec=max(0.0, deadline - time.monotonic()),
+            env=env,
         )
     except (subprocess.TimeoutExpired, OSError):
-        return {"status": "unknown", "git_commit": None, "git_dirty": None}
+        return unknown
 
-    if commit.returncode != 0 or status.returncode != 0:
-        return {"status": "unknown", "git_commit": None, "git_dirty": None}
-    return {
-        "status": "present",
-        "git_commit": commit.stdout.strip(),
-        "git_dirty": bool(status.stdout),
-    }
+    sha = commit.stdout.strip()
+    if (
+        commit.returncode != 0
+        or status.returncode != 0
+        or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha) is None
+    ):
+        return unknown
+    return {"status": "present", "git_commit": sha, "git_dirty": bool(status.stdout)}
 
 
 def validate_sandbox_limits(limits: SandboxLimits) -> list[str]:
@@ -643,8 +726,8 @@ def _build_bwrap_args(
     argv: Sequence[str],
     mounts: Sequence[tuple[Path, str]],
     *,
-    start_nonce: str | None = None,
-    limits: SandboxLimits | None = None,
+    start_nonce: str,
+    limits: SandboxLimits,
 ) -> list[str]:
     """Build minimal allowlisted OS runtime, RO /, minimal /dev, single scratch FS."""
     cmd: list[str] = [
@@ -719,20 +802,16 @@ def _build_bwrap_args(
         for host_path, mount_name in mounts:
             cmd.extend(["--ro-bind", str(host_path), f"/inputs/{mount_name}"])
 
-    inner_argv: list[str]
-    if start_nonce is not None and limits is not None:
-        inner_argv = [
-            "/usr/bin/sh",
-            "-c",
-            _INNER_START_SCRIPT,
-            "_",
-            start_nonce,
-            str(limits.scratch_mib * 1024),
-            str(limits.scratch_inodes),
-            *argv,
-        ]
-    else:
-        inner_argv = list(argv)
+    inner_argv = [
+        "/usr/bin/python3",
+        "-IBS",
+        "-c",
+        _INNER_START_SCRIPT,
+        start_nonce,
+        str(limits.scratch_mib * 1024 * 1024),
+        str(limits.scratch_inodes),
+        *argv,
+    ]
 
     cmd.extend(
         [
@@ -782,39 +861,36 @@ def _build_systemd_command(  # noqa: PLR0913
     limits: SandboxLimits,
     bwrap_cmd: list[str],
     *,
-    marker_path: Path | None = None,
-    start_nonce: str | None = None,
+    marker_path: Path,
+    start_nonce: str,
 ) -> list[str]:
     assert backend.systemd_run_path is not None
-    cpu_pct = max(10, round(limits.cpu_cores * 100))
-    runtime_max = max(1, math.ceil(limits.timeout_sec))
+    cpu_pct = int(Decimal(str(limits.cpu_cores)) * 100)
+    runtime_us = int(Decimal(str(limits.timeout_sec)) * 1_000_000)
     mem_bytes = limits.memory_mib * 1024 * 1024
-    scratch_kib = limits.scratch_mib * 1024
+    scratch_bytes = limits.scratch_mib * 1024 * 1024
     tmpfs_spec = (
         f"{SCRATCH_HOST_MOUNTPOINT}:size={limits.scratch_mib}M,"
         f"nr_inodes={limits.scratch_inodes}"
     )
-    exec_cmd: list[str]
-    if marker_path is not None and start_nonce is not None:
-        assert backend.systemctl_path is not None
-        exec_cmd = [
-            "/usr/bin/sh",
-            "-c",
-            _OUTER_PREEXEC_SCRIPT,
-            "_",
-            str(marker_path),
-            str(cpu_pct),
-            str(mem_bytes),
-            str(limits.pids),
-            str(scratch_kib),
-            str(limits.scratch_inodes),
-            start_nonce,
-            backend.systemctl_path,
-            unit_name,
-            *bwrap_cmd,
-        ]
-    else:
-        exec_cmd = list(bwrap_cmd)
+    assert backend.systemctl_path is not None
+    exec_cmd = [
+        "/usr/bin/python3",
+        "-IBS",
+        "-c",
+        _OUTER_PREEXEC_SCRIPT,
+        str(marker_path),
+        str(cpu_pct),
+        str(mem_bytes),
+        str(limits.pids),
+        str(runtime_us),
+        str(scratch_bytes),
+        str(limits.scratch_inodes),
+        start_nonce,
+        backend.systemctl_path,
+        unit_name,
+        *bwrap_cmd,
+    ]
 
     return [
         backend.systemd_run_path,
@@ -828,10 +904,11 @@ def _build_systemd_command(  # noqa: PLR0913
         f"--property=MemoryMax={limits.memory_mib}M",
         "--property=MemorySwapMax=0",
         f"--property=TasksMax={limits.pids}",
-        f"--property=RuntimeMaxSec={runtime_max}",
+        f"--property=RuntimeMaxSec={runtime_us}us",
         f"--property=TemporaryFileSystem={tmpfs_spec}",
         "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
         "--property=SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register",
+        "--property=NoNewPrivileges=yes",
         "--property=LockPersonality=yes",
         "--property=RestrictRealtime=yes",
         "--property=SystemCallArchitectures=native",
@@ -844,66 +921,7 @@ def _build_systemd_command(  # noqa: PLR0913
     ]
 
 
-def _verify_live_unit_cgroup_limits(  # noqa: PLR0911
-    systemctl_path: str,
-    unit_name: str,
-    limits: SandboxLimits,
-    *,
-    cgroup_root: Path = Path("/sys/fs/cgroup"),
-) -> tuple[bool, str | None]:
-    """Verify actual kernel cgroup v2 files & systemd properties on a live unit."""
-    info = inspect_unit_state(systemctl_path, unit_name, include_limits=True)
-    if "_error" in info:
-        return False, f"Cannot inspect live unit properties: {info['_error']}"
-    if info.get("ActiveState") != "active":
-        return False, f"Live probe unit not active: {info.get('ActiveState')!r}"
-    if info.get("KillMode") != "control-group":
-        return False, f"Unexpected KillMode: {info.get('KillMode')!r}"
-    if info.get("OOMPolicy") != "kill":
-        return False, f"Unexpected OOMPolicy: {info.get('OOMPolicy')!r}"
-
-    expected_runtime = f"{max(1, math.ceil(limits.timeout_sec))}s"
-    runtime_val = info.get("RuntimeMaxUSec", "")
-    if runtime_val != expected_runtime:
-        return (
-            False,
-            f"Unexpected RuntimeMaxUSec={runtime_val!r} "
-            f"(expected {expected_runtime!r})",
-        )
-
-    cg_rel = info.get("ControlGroup", "")
-    if not cg_rel.startswith("/") or ".." in Path(cg_rel).parts:
-        return False, f"Invalid live unit ControlGroup: {cg_rel!r}"
-    cg_dir = cgroup_root / cg_rel.lstrip("/")
-
-    try:
-        cpu_parts = (cg_dir / "cpu.max").read_text(encoding="utf-8").strip().split()
-        mem_max = (cg_dir / "memory.max").read_text(encoding="utf-8").strip()
-        swap_max = (cg_dir / "memory.swap.max").read_text(encoding="utf-8").strip()
-        pids_max = (cg_dir / "pids.max").read_text(encoding="utf-8").strip()
-    except OSError as exc:
-        return False, f"Cannot read live cgroup v2 files under {cg_dir}: {exc}"
-
-    if len(cpu_parts) != 2 or not (cpu_parts[0].isdigit() and cpu_parts[1].isdigit()):
-        return False, f"Invalid cpu.max value: {cpu_parts!r}"
-    quota, period = int(cpu_parts[0]), int(cpu_parts[1])
-    exp_pct = max(10, round(limits.cpu_cores * 100))
-    if period <= 0 or quota * 100 != exp_pct * period:
-        return (
-            False,
-            f"cpu.max mismatch: {quota} {period} (expected {exp_pct}%)",
-        )
-    exp_mem = str(limits.memory_mib * 1024 * 1024)
-    if mem_max != exp_mem:
-        return False, f"memory.max mismatch: {mem_max!r} != {exp_mem!r}"
-    if swap_max != "0":
-        return False, f"memory.swap.max mismatch: {swap_max!r} != '0'"
-    if pids_max != str(limits.pids):
-        return False, f"pids.max mismatch: {pids_max!r} != {str(limits.pids)!r}"
-    return True, None
-
-
-def _verify_live_backend(  # noqa: PLR0911, PLR0915
+def _verify_live_backend(  # noqa: PLR0911
     backend: SandboxBackendStatus,
 ) -> tuple[bool, str | None]:
     """Trusted pre-exec check of live cgroup limits, tmpfs, /dev, /proc, net, filter."""
@@ -913,8 +931,8 @@ def _verify_live_backend(  # noqa: PLR0911, PLR0915
     dev_errors = _validate_minimal_devices()
     if dev_errors:
         return False, "; ".join(dev_errors)
-    if not Path("/usr/bin/sh").is_file():
-        return False, "/usr/bin/sh unavailable for trusted pre-exec wrapper"
+    if not Path("/usr/bin/python3").is_file():
+        return False, "sandbox_trusted_python_unavailable"
 
     cache_key = (
         backend.bwrap_path,
@@ -947,10 +965,9 @@ def _verify_live_backend(  # noqa: PLR0911, PLR0915
     #    device paths are absent
     # 4. /proc/self/mountinfo has no unexpected rw mounts
     # 5. /usr/local absent, 0 routes, AF_VSOCK blocked with EAFNOSUPPORT
-    # 6. Wait for host to inspect live kernel cgroup v2 files + systemd unit properties
+    # The same wrappers used for each run verify limits before the fixture starts.
     probe_code = (
-        "import errno, os, pathlib, signal, socket, stat, sys\n"
-        "signal.alarm(5)\n"
+        "import errno, os, pathlib, socket, stat, sys\n"
         "devs = set()\n"
         "inos = set()\n"
         "for p in ('/work', '/tmp', '/dev/shm'):\n"
@@ -996,89 +1013,48 @@ def _verify_live_backend(  # noqa: PLR0911, PLR0915
         "    sys.exit(22)\n"
         "except OSError as e:\n"
         "    assert e.errno == errno.EAFNOSUPPORT\n"
-        "print('PROBE_READY', flush=True)\n"
-        "sys.stdin.read(1)\n"
         "print('LIVE_PROBE_OK', flush=True)\n"
     )
-    bwrap_cmd = _build_bwrap_args(
-        backend.bwrap_path, ["/usr/bin/python3", "-c", probe_code], ()
-    )
-    full_cmd = _build_systemd_command(backend, unit_name, probe_limits, bwrap_cmd)
-    proc: subprocess.Popen[str] | None = None
-    cg_ok = False
-    cg_err: str | None = None
-    stdout_text = ""
-    stderr_text = ""
+    nonce = uuid4().hex
     try:
-        proc = subprocess.Popen(
-            full_cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            close_fds=True,
-        )
-        assert proc.stdout is not None and proc.stdin is not None
-        ready_line = ""
-        deadline = time.monotonic() + 5.0
-        ready_box: list[str] = []
-
-        def _read_ready() -> None:
-            assert proc is not None and proc.stdout is not None
-            try:
-                ready_box.append(proc.stdout.readline())
-            except OSError:
-                pass
-
-        reader = threading.Thread(target=_read_ready, daemon=True)
-        reader.start()
-        reader.join(timeout=max(0.5, deadline - time.monotonic()))
-        if ready_box:
-            ready_line = ready_box[0].strip()
-
-        if ready_line == "PROBE_READY":
-            probe_info = inspect_unit_state(backend.systemctl_path, unit_name)
-            probe_cg = probe_info.get("ControlGroup", "")
-            cg_ok, cg_err = _verify_live_unit_cgroup_limits(
-                backend.systemctl_path, unit_name, probe_limits
+        with tempfile.TemporaryDirectory(prefix="research-sandbox-probe-") as directory:
+            marker_path = _create_run_marker_file(Path(directory), "probe")
+            bwrap_cmd = _build_bwrap_args(
+                backend.bwrap_path,
+                ["/usr/bin/python3", "-IBS", "-c", probe_code],
+                (),
+                start_nonce=nonce,
+                limits=probe_limits,
             )
-            out_rest, stderr_text = proc.communicate(input="", timeout=4.0)
-            stdout_text = ready_line + "\n" + (out_rest or "")
-        else:
-            probe_cg = ""
-            proc.kill()
-            out_rest, stderr_text = proc.communicate(timeout=3.0)
-            stdout_text = ready_line + "\n" + (out_rest or "")
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        if proc is not None:
-            try:
-                proc.kill()
-                proc.wait(timeout=2.0)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-        _force_stop_unit(backend.systemctl_path, unit_name, require_cgroup_path=False)
-        return False, f"Trusted pre-exec sandbox probe failed: {exc}"
+            full_cmd = _build_systemd_command(
+                backend,
+                unit_name,
+                probe_limits,
+                bwrap_cmd,
+                marker_path=marker_path,
+                start_nonce=nonce,
+            )
+            outcome = _execute_systemd_bwrap(
+                full_cmd,
+                systemctl_path=backend.systemctl_path,
+                unit_name=unit_name,
+                timeout_sec=probe_limits.timeout_sec,
+                marker_path=marker_path,
+                start_nonce=nonce,
+            )
+    except OSError:
+        return False, "sandbox_live_probe_setup_failed"
 
-    stopped_ok, stop_err = _force_stop_unit(
-        backend.systemctl_path,
-        unit_name,
-        expected_cgroup=probe_cg or None,
-        require_cgroup_path=bool(probe_cg),
-    )
-    if not stopped_ok:
-        return (
-            False,
-            f"Trusted pre-exec probe unit cleanup unconfirmed: {stop_err}",
-        )
-    if not cg_ok:
-        detail = cg_err or stderr_text.strip()[:200]
-        return False, f"Trusted pre-exec cgroup verification failed: {detail}"
-    if proc.returncode != 0 or "LIVE_PROBE_OK" not in stdout_text:
-        err_snip = (stderr_text or "").strip()[:200]
-        return (
-            False,
-            f"Trusted pre-exec sandbox probe failed (rc={proc.returncode}): {err_snip}",
-        )
+    if not outcome.cleanup_confirmed:
+        return False, "sandbox_live_probe_cleanup_unconfirmed"
+    if (
+        outcome.status != "completed"
+        or not outcome.command_executed
+        or outcome.stdout.strip() != "LIVE_PROBE_OK"
+        or outcome.stdout_truncated
+        or outcome.stderr_truncated
+    ):
+        return False, outcome.refusal_reason or "sandbox_live_probe_failed"
 
     with _LIVE_VERIFY_LOCK:
         _LIVE_VERIFY_CACHE[cache_key] = (True, None)
@@ -1134,18 +1110,15 @@ def probe_sandbox_backend(
     systemd_user_ready = False
     if systemctl is not None:
         try:
-            res = subprocess.run(
+            res = _capture_bounded(
                 [systemctl, "--user", "show", "--property=Version"],
-                capture_output=True,
-                text=True,
-                timeout=3.0,
-                check=False,
+                timeout_sec=3.0,
             )
             systemd_user_ready = res.returncode == 0 and "Version=" in res.stdout
             if not systemd_user_ready:
                 reasons.append("systemd --user manager not reachable")
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            reasons.append(f"systemd --user probe failed: {exc}")
+        except (subprocess.TimeoutExpired, OSError):
+            reasons.append("sandbox_systemd_manager_probe_failed")
 
     base_status = SandboxBackendStatus(
         available=not reasons,
@@ -1177,7 +1150,7 @@ def _pid_is_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
     except OSError as exc:
-        return exc.errno == errno.EPERM
+        return exc.errno != errno.ESRCH
     return True
 
 
@@ -1223,6 +1196,7 @@ class StopEvidence:
     checked_utc: str
     boot_id: str
     reason: str | None = None
+    reason_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2209,6 +2183,16 @@ class SandboxAdmissionLedger:
                     cgroup_root=self._cgroup_root,
                 )
                 if not ev.verified_inactive:
+                    action = {
+                        "sandbox_stop_manager_unreachable": (
+                            "kept_manager_uncertain_same_boot"
+                        ),
+                        "sandbox_stop_cgroup_unreadable": (
+                            "kept_cgroup_unreadable_same_boot"
+                        ),
+                    }.get(
+                        ev.reason_code or "", "kept_no_positive_stop_evidence_same_boot"
+                    )
                     entries.append(
                         _make_entry(
                             slot_id=sid,
@@ -2217,7 +2201,7 @@ class SandboxAdmissionLedger:
                             slot_boot=entry_boot,
                             slot_launch=launch_state,
                             slot_cleanup=cleanup_st,
-                            action="kept_no_positive_stop_evidence_same_boot",
+                            action=action,
                             reclaimed=False,
                             reason=ev.reason
                             or "Positive unit stop and exact cgroup emptiness "
@@ -2330,25 +2314,16 @@ def inspect_unit_state(
     include_limits: bool = False,
 ) -> dict[str, str]:
     """Read state/cgroup (and optional limit) properties for a named transient unit."""
-    props = "LoadState,ActiveState,SubState,TasksCurrent,ControlGroup"
+    props = "LoadState,ActiveState,SubState,TasksCurrent,ControlGroup,Result"
     if include_limits:
         props += (
             ",CPUQuotaPerSecUSec,MemoryMax,MemorySwapMax,TasksMax,"
             "RuntimeMaxUSec,KillMode,OOMPolicy"
         )
     try:
-        res = subprocess.run(
-            [
-                systemctl_path,
-                "--user",
-                "show",
-                f"--property={props}",
-                unit_name,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
+        res = _capture_bounded(
+            [systemctl_path, "--user", "show", f"--property={props}", unit_name],
+            timeout_sec=2.0,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         return {
@@ -2388,8 +2363,9 @@ def _reset_failed_unit_best_effort(systemctl_path: str, unit_name: str) -> None:
     try:
         subprocess.run(
             [systemctl_path, "--user", "reset-failed", unit_name],
-            capture_output=True,
-            text=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             timeout=2.0,
             check=False,
         )
@@ -2412,6 +2388,7 @@ def verify_unit_stop_evidence(  # noqa: PLR0911, PLR0913
 
     def _fail(  # noqa: PLR0913
         reason: str,
+        reason_code: str | None = None,
         *,
         load_state: str = "unknown",
         active_state: str = "unknown",
@@ -2431,6 +2408,7 @@ def verify_unit_stop_evidence(  # noqa: PLR0911, PLR0913
             checked_utc=checked_utc,
             boot_id=boot_id,
             reason=reason,
+            reason_code=reason_code,
         )
 
     if not systemctl_path or not unit_name:
@@ -2440,7 +2418,10 @@ def verify_unit_stop_evidence(  # noqa: PLR0911, PLR0913
 
     info = inspect_unit_state(systemctl_path, unit_name)
     if "_error" in info:
-        return _fail(f"systemd unit inspection failed: {info['_error']}")
+        return _fail(
+            f"systemd unit inspection failed: {info['_error']}",
+            reason_code="sandbox_stop_manager_unreachable",
+        )
 
     load_state = info.get("LoadState", "")
     active_state = info.get("ActiveState", "")
@@ -2481,7 +2462,9 @@ def verify_unit_stop_evidence(  # noqa: PLR0911, PLR0913
 
     eff_cg = expected_cgroup or reported_cg or ""
 
-    if require_loaded_unit and load_state != "loaded":
+    if load_state not in {"loaded", "not-found"} or (
+        require_loaded_unit and load_state != "loaded"
+    ):
         return _fail(
             f"Unit {unit_name} LoadState={load_state!r} (bare absence is not "
             "positive stop proof on current boot)",
@@ -2541,12 +2524,23 @@ def verify_unit_stop_evidence(  # noqa: PLR0911, PLR0913
 
     cg_dir = cgroup_root / eff_cg.lstrip("/")
     try:
+        if not stat.S_ISDIR(cgroup_root.lstat().st_mode):
+            raise OSError("cgroup root is not a directory")
+    except OSError:
+        return _fail(
+            f"Cannot inspect cgroup root {cgroup_root}",
+            reason_code="sandbox_stop_cgroup_unreadable",
+            cgroup_path=eff_cg,
+        )
+
+    try:
         st_cg = os.lstat(cg_dir)
     except FileNotFoundError:
         st_cg = None
     except OSError as exc:
         return _fail(
             f"Cannot stat cgroup {cg_dir}: {exc}",
+            reason_code="sandbox_stop_cgroup_unreadable",
             load_state=load_state,
             active_state=active_state,
             sub_state=sub_state,
@@ -2565,37 +2559,37 @@ def verify_unit_stop_evidence(  # noqa: PLR0911, PLR0913
                 cgroup_path=eff_cg,
             )
         try:
-            procs = (cg_dir / "cgroup.procs").read_text(encoding="utf-8").strip()
-            events = (cg_dir / "cgroup.events").read_text(encoding="utf-8")
-        except FileNotFoundError:
-            if cg_dir.exists():
-                return _fail(
-                    f"Unit cgroup {cg_dir} exists but lacks cgroup.procs/cgroup.events",
-                    load_state=load_state,
-                    active_state=active_state,
-                    sub_state=sub_state,
-                    tasks_current=tasks,
-                    cgroup_path=eff_cg,
-                )
+            with (cg_dir / "cgroup.procs").open("rb") as stream:
+                has_processes = bool(stream.read(1))
+            with (cg_dir / "cgroup.events").open("rb") as stream:
+                events = stream.read(4097)
+            populated = [
+                line for line in events.splitlines() if line.startswith(b"populated ")
+            ]
+            if len(events) > 4096 or populated not in (
+                [b"populated 0"],
+                [b"populated 1"],
+            ):
+                raise OSError("invalid cgroup.events")
         except OSError as exc:
             return _fail(
                 f"Cannot verify cgroup {cg_dir} emptiness: {exc}",
+                reason_code="sandbox_stop_cgroup_unreadable",
                 load_state=load_state,
                 active_state=active_state,
                 sub_state=sub_state,
                 tasks_current=tasks,
                 cgroup_path=eff_cg,
             )
-        else:
-            if procs or "populated 0" not in events:
-                return _fail(
-                    f"Unit cgroup {cg_dir} still populated",
-                    load_state=load_state,
-                    active_state=active_state,
-                    sub_state=sub_state,
-                    tasks_current=tasks,
-                    cgroup_path=eff_cg,
-                )
+        if has_processes or populated == [b"populated 1"]:
+            return _fail(
+                f"Unit cgroup {cg_dir} still populated",
+                load_state=load_state,
+                active_state=active_state,
+                sub_state=sub_state,
+                tasks_current=tasks,
+                cgroup_path=eff_cg,
+            )
 
     return StopEvidence(
         unit_name=unit_name,
@@ -2660,8 +2654,9 @@ def _force_stop_unit(  # noqa: PLR0913
         try:
             subprocess.run(
                 action,
-                capture_output=True,
-                text=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 timeout=3.0,
                 check=False,
             )
@@ -2728,6 +2723,53 @@ def _drain_stream_bounded(
             pass
 
 
+_RECORD_REASON_CODES = frozenset(
+    {
+        "sandbox_preflight_refused",
+        "sandbox_admission_refused",
+        "sandbox_marker_preparation_failed",
+        "sandbox_submission_transition_failed",
+        "sandbox_popen_failed_before_launch",
+        "sandbox_marker_unwritable_before_exec",
+        "sandbox_per_unit_cgroup_or_scratch_validation_failed",
+        "sandbox_per_run_mount_containment_validation_failed",
+        "sandbox_per_run_isolation_validation_failed",
+        "sandbox_bwrap_setup_or_marker_write_failed_before_exec",
+        "sandbox_start_marker_unreadable",
+        "sandbox_start_marker_missing",
+        "sandbox_execution_ambiguous_missing_marker",
+        "sandbox_timed_out_during_bwrap_setup_before_exec",
+        "sandbox_sigkill_cause_unknown",
+        "sandbox_process_returncode_unavailable",
+    }
+)
+
+
+class _RecordWriteError(OSError):
+    """Failure with a fixed reason safe to return to the caller."""
+
+
+def _check_record_capacity(dir_fd: int, payload_bytes: int, max_files: int) -> None:
+    """Count all directory entries under the writer lock, stopping at either cap."""
+    if max_files < 1:
+        raise _RecordWriteError("sandbox_record_file_limit")
+    total = payload_bytes
+    with os.scandir(dir_fd) as entries:
+        for count, entry in enumerate(entries, start=1):
+            if count >= max_files:
+                raise _RecordWriteError(
+                    "sandbox_record_file_limit (existing files preserved)"
+                )
+            info = entry.stat(follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise _RecordWriteError("sandbox_record_unexpected_entry")
+            total += info.st_size
+            if total > MAX_RECORD_TOTAL_BYTES:
+                raise _RecordWriteError(
+                    "sandbox_record_total_bytes_limit (existing files preserved)"
+                )
+
+
 def _write_best_effort_record(  # noqa: PLR0913
     record_dir: Path | None,
     sandbox_id: str,
@@ -2736,67 +2778,71 @@ def _write_best_effort_record(  # noqa: PLR0913
     finished_utc: str,
     *,
     max_record_files: int = MAX_RECORD_FILES_PER_DIR,
+    refusal_code: str | None = None,
 ) -> tuple[bool, str | None, str | None]:
-    """Write bounded redacted metadata without ever deleting or overwriting files."""
+    """Publish one bounded record under a shared directory lock."""
     if record_dir is None:
         return False, None, None
-    try:
-        if record_dir.is_symlink():
-            raise OSError(
-                f"Refusing to write sandbox record into symlink: {record_dir}"
-            )
-        record_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(record_dir, 0o700)
-        st = os.lstat(record_dir)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-            raise OSError(f"Untrusted sandbox record directory: {record_dir}")
-
-        existing_count = sum(1 for _ in record_dir.glob("*.sandbox.json"))
-        if max_record_files > 0 and existing_count >= max_record_files:
-            return (
-                False,
-                None,
-                f"Record directory file cap reached ({existing_count}/"
-                f"{max_record_files}); existing files preserved",
-            )
-
-        record_path = record_dir / f"{sandbox_id}.sandbox.json"
-        if record_path.is_symlink() or record_path.exists():
-            raise OSError(
-                f"Refusing to overwrite existing/symlink record: {record_path}"
-            )
-        rel_display = record_path.name
-        if len(rel_display) > MAX_RESULTS_PATH_CHARS:
-            rel_display = rel_display[:MAX_RESULTS_PATH_CHARS]
+    rel_display = f"{sandbox_id}.sandbox.json"
+    if not SAFE_BASENAME_RE.fullmatch(sandbox_id):
+        return False, None, "sandbox_record_invalid_id"
+    payload = result.to_metadata_dict()
+    code = refusal_code or result.refusal_reason
+    if result.status == "refused":
+        # Refusal records need only an identity, a status and a fixed reason.
         payload = {
-            **result.to_metadata_dict(),
-            "started_utc": started_utc,
-            "finished_utc": finished_utc,
-            "results_path": rel_display,
+            "schema_version": 1,
+            "sandbox_id": sandbox_id,
+            "run_mode": RunMode.SANDBOX.value,
+            "status": "refused",
+            "ok": False,
+            "command_executed": False,
+            "refusal_reason": (
+                code if code in _RECORD_REASON_CODES else "sandbox_refused"
+            ),
+            "elapsed_ms": round(result.elapsed_ms, 3),
         }
-        encoded = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode(
-            "utf-8"
-        )
-        if len(encoded) > MAX_RECORD_BYTES:
-            return (
-                False,
-                None,
-                f"Sandbox record exceeds {MAX_RECORD_BYTES} byte cap; write skipped",
+    else:
+        payload["results_path"] = rel_display
+        payload["refusal_reason"] = code if code in _RECORD_REASON_CODES else None
+        if result.cleanup_error is not None:
+            payload["cleanup_error"] = "sandbox_cleanup_unconfirmed"
+    payload.update(started_utc=started_utc, finished_utc=finished_utc)
+    encoded = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(encoded) > min(MAX_RECORD_BYTES, MAX_RECORD_TOTAL_BYTES):
+        return False, None, "sandbox_record_size_limit"
+
+    try:
+        record_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        dir_fd = os.open(record_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(dir_fd)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise _RecordWriteError("sandbox_record_directory_untrusted")
+            fcntl.flock(dir_fd, fcntl.LOCK_EX)
+            _check_record_capacity(
+                dir_fd, len(encoded), min(max_record_files, MAX_RECORD_FILES_PER_DIR)
             )
-        tmp_path = record_dir / f".{sandbox_id}.{uuid4().hex}.tmp"
-        fd = os.open(
-            tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600
-        )
-        try:
-            os.write(fd, encoded)
+            # The unnamed inode never consumes a directory entry. linkat publishes
+            # it atomically and refuses an existing name. Closing drops failed writes.
+            fd = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=dir_fd)
+            try:
+                if os.write(fd, encoded) != len(encoded):
+                    raise _RecordWriteError("sandbox_record_short_write")
+                os.link(
+                    f"/proc/self/fd/{fd}",
+                    rel_display,
+                    dst_dir_fd=dir_fd,
+                    follow_symlinks=True,
+                )
+            finally:
+                os.close(fd)
         finally:
-            os.close(fd)
-        try:
-            os.link(tmp_path, record_path)
-        finally:
-            tmp_path.unlink(missing_ok=True)
-    except OSError as exc:
-        return False, None, f"Best-effort sandbox record write failed: {exc}"
+            os.close(dir_fd)
+    except _RecordWriteError as exc:
+        return False, None, str(exc)
+    except OSError:
+        return False, None, "sandbox_record_write_failed"
     return True, rel_display, None
 
 
@@ -2807,6 +2853,7 @@ def _refusal_result(  # noqa: PLR0913
     limits: SandboxLimits,
     git_state: dict[str, Any],
     reason: str,
+    refusal_code: str,
     elapsed_ms: float,
     record_enabled: bool,
     record_dir: Path | None,
@@ -2835,7 +2882,7 @@ def _refusal_result(  # noqa: PLR0913
         base,
         started_utc,
         finished_utc,
-        max_record_files=MAX_RECORD_FILES_PER_DIR,
+        refusal_code=refusal_code,
     )
     return replace(
         base,
@@ -2963,6 +3010,7 @@ def _classify_execution_outcome(  # noqa: PLR0911, PLR0913
     mount_fail_prefix = f"MOUNT_FAIL:{start_nonce}:"
     cgroup_ok_line = f"CGROUP_OK:{start_nonce}"
     started_line = f"STARTED:{start_nonce}"
+    isolation_fail_line = f"ISOLATION_FAIL:{start_nonce}"
 
     for ln in marker_lines:
         if ln.startswith(cgroup_fail_prefix):
@@ -2977,6 +3025,9 @@ def _classify_execution_outcome(  # noqa: PLR0911, PLR0913
                 False,
                 "sandbox_per_run_mount_containment_validation_failed",
             )
+
+    if isolation_fail_line in marker_lines:
+        return "refused", False, "sandbox_per_run_isolation_validation_failed"
 
     if started_line in marker_lines:
         if timed_out:
@@ -3001,6 +3052,9 @@ def _classify_execution_outcome(  # noqa: PLR0911, PLR0913
             False,
             "sandbox_bwrap_setup_or_marker_write_failed_before_exec",
         )
+
+    if returncode == 96 and not marker_lines:
+        return "refused", False, "sandbox_marker_unwritable_before_exec"
 
     # Without any positive pre-exec/fail marker, execution status is ambiguous.
     return (
@@ -3137,13 +3191,14 @@ def _execute_systemd_bwrap(  # noqa: PLR0913, PLR0915
         done_event.set()
         t_ack.join(timeout=0.5)
         marker_lines, marker_err = _read_marker_lines(marker_path)
+        post_info = inspect_unit_state(systemctl_path, unit_name)
+        timed_out = timed_out or post_info.get("Result") == "timeout"
         ack_cg = _extract_acknowledged_cgroup_path(marker_lines, start_nonce, unit_name)
         if ack_cg is None and ack_recorded_cg:
             ack_cg = ack_recorded_cg[0]
         if ack_cg is None and live_obs_cg is not None:
             ack_cg = live_obs_cg
         if ack_cg is None:
-            post_info = inspect_unit_state(systemctl_path, unit_name)
             post_cg = post_info.get("ControlGroup", "")
             if post_info.get("LoadState") == "loaded" and _is_trusted_unit_cgroup_path(
                 post_cg, unit_name
@@ -3285,13 +3340,14 @@ def run_sandbox(  # noqa: PLR0913, PLR0915
         else {"status": "omitted", "git_commit": None, "git_dirty": None}
     )
 
-    def _refuse(reason: str) -> SandboxResult:
+    def _refuse(reason: str, code: str) -> SandboxResult:
         res = _refusal_result(
             sandbox_id=sandbox_id,
             redacted_cmd=redacted_cmd,
             limits=eff_limits,
             git_state=git_state,
             reason=reason,
+            refusal_code=code,
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             record_enabled=record_enabled,
             record_dir=record_dir,
@@ -3305,7 +3361,9 @@ def run_sandbox(  # noqa: PLR0913, PLR0915
         argv, eff_limits, inputs, backend_config
     )
     if preflight_err is not None or backend is None:
-        return _refuse(preflight_err or "Sandbox preflight failed")
+        return _refuse(
+            preflight_err or "Sandbox preflight failed", "sandbox_preflight_refused"
+        )
 
     assert backend.bwrap_path is not None
     assert backend.systemctl_path is not None
@@ -3323,14 +3381,20 @@ def run_sandbox(  # noqa: PLR0913, PLR0915
         sandbox_id, eff_limits, unit_name=unit_name
     )
     if not admitted:
-        return _refuse(admission_reason or "Aggregate admission denied")
+        return _refuse(
+            admission_reason or "Aggregate admission denied",
+            "sandbox_admission_refused",
+        )
 
     start_nonce = uuid4().hex
     try:
         marker_path = _create_run_marker_file(eff_admission_dir, sandbox_id)
     except OSError as exc:
         ledger.abort_pre_launch(sandbox_id)
-        return _refuse(f"Cannot prepare trusted pre-exec marker file: {exc}")
+        return _refuse(
+            f"Cannot prepare trusted pre-exec marker file: {exc}",
+            "sandbox_marker_preparation_failed",
+        )
 
     marked_submitting, sub_mark_err = ledger.mark_submitting(sandbox_id)
     if not marked_submitting:
@@ -3338,7 +3402,10 @@ def run_sandbox(  # noqa: PLR0913, PLR0915
             marker_path.unlink(missing_ok=True)
         except OSError:
             pass
-        return _refuse(sub_mark_err or "Cannot transition reservation to submitting")
+        return _refuse(
+            sub_mark_err or "Cannot transition reservation to submitting",
+            "sandbox_submission_transition_failed",
+        )
 
     bwrap_cmd = _build_bwrap_args(
         backend.bwrap_path,
