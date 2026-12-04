@@ -11,13 +11,15 @@
 - ラインカード: `docs/lines/<line-id>.md`
 - 元となる探索メモ: `docs/studies/<exploration-note>.md`
 - 関連する判断: `docs/decisions/<adr>.md`
-- メタデータ契約の 6 軸（固定値・分離管理）:
+- メタデータ契約の軸（固定値・独立管理）:
   - `document_state`: `draft` / `review` / `approved` / `superseded` / `archived`
   - `decision_state`: `proposed` / `accepted` / `rejected` / `superseded` / `not_applicable`
   - `run_state`: `incomplete` / `failed` / `completed` / `not_applicable`
+  - `run_mode`: `layer` および `run_state` とは独立に記録する（過去の記録等で欠落している場合は `unknown` のまま保持し、他軸から導出しない）
   - `evidence_class`: 主張ごとに `lean_checked` / `paper_proof` / `finite_exhaustive` / `empirical` / `hypothesis` を明示（混合主張へ一括 `exact` を付けない）
   - `layer`: `confirmation`
   - `record_category`: `research`
+- 探索からの昇格原則: 元の探索メモや探索 run を改変・再実行・直接確認公開してはならず、本ひな形による独立した新規の事前登録計画・新規 run を作成して元記録を参照する。
 
 ### 事前登録仕様（実行前に固定）
 

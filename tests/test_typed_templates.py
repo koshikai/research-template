@@ -56,13 +56,18 @@ def test_typed_template_separates_authorization_publication_and_verification(
     assert "`record_category`" in body
     assert "`layer`" in body
     assert "`evidence_class`" in body
+    assert "`run_mode`" in body
+    assert "`unknown`" in body
 
 
 def test_typed_templates_cover_exploration_confirmation_synthesis_and_proof() -> None:
     exploration = (TEMPLATES_DIR / "exploration-note.md").read_text(encoding="utf-8")
     assert "`layer`: `exploration`" in exploration
+    assert "`finite_exhaustive`" in exploration
+    assert "Exploration チャネル" in exploration
     assert "独立 seed" in exploration
     assert "観測された差" in exploration
+    assert "改変・再実行" in exploration
 
     confirmation = (TEMPLATES_DIR / "confirmation-prereg.md").read_text(
         encoding="utf-8"
@@ -70,6 +75,7 @@ def test_typed_templates_cover_exploration_confirmation_synthesis_and_proof() ->
     assert "`layer`: `confirmation`" in confirmation
     assert "事前登録" in confirmation
     assert "verify_run" in confirmation
+    assert "改変・再実行" in confirmation
 
     synthesis = (TEMPLATES_DIR / "synthesis-memo.md").read_text(encoding="utf-8")
     assert "aggregation_parents" in synthesis

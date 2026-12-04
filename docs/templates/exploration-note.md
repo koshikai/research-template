@@ -10,11 +10,12 @@
 
 - ラインカード: `docs/lines/<line-id>.md`
 - 関連する判断: `docs/decisions/<adr>.md`（なければ「なし」）
-- メタデータ契約の 6 軸（固定値・分離管理）:
+- メタデータ契約の軸（固定値・独立管理）:
   - `document_state`: `draft` / `review` / `approved` / `superseded` / `archived`
   - `decision_state`: `not_applicable`（探索メモ単体では方針決定を行わない）
   - `run_state`: `incomplete` / `failed` / `completed` / `not_applicable`
-  - `evidence_class`: `hypothesis` または `empirical`（探索段階の主張へ一括 `exact` を付けない）
+  - `run_mode`: `layer` および `run_state` とは独立に記録する（過去の記録等で `run_mode` が欠落している場合は `unknown` のまま保持し、`layer` や `run_state` から自動推定・導出しない）
+  - `evidence_class`: `hypothesis` / `empirical` / `finite_exhaustive`（明示した有限範囲での全数検証は探索層でも `finite_exhaustive` を用いてよいが、それにより自動的に `confirmation` へ昇格しない。混合主張へ一括 `exact` は付けない）
   - `layer`: `exploration`
   - `record_category`: `research`
 
@@ -26,7 +27,7 @@
 | 評価指標（単位・分母） | 指標名、単位、分母を必ず明記 |
 | 独立 seed 一覧 | 例: `seed = 101, 102, 103`（決定論的計算なら「該当なし（決定論的）」と明記） |
 | 計算・時間予算と停止条件 | 上限ステップ、時間上限、打ち切り条件 |
-| 確認層（`confirmation`）への昇格条件 | 事前登録へ進むための観察条件 |
+| 確認層（`confirmation`）への昇格条件 | 別の新規確認計画（事前登録）を参照して独立実行する条件を記す（元の探索記録・run 自体は改変・再実行・確認扱いでの公開をしない） |
 
 ## 結果
 
@@ -64,5 +65,5 @@
 | 区分 | 担当・状態 | 備考 |
 | --- | --- | --- |
 | 実験実行承認（Experiment Authorization） | 研究者 / `pending` | 計算資源・外部実行を伴う場合は実行前に承認を得る |
-| 外部公開・本番反映（Publication / Integration） | 研究者 / `not_applicable` | 探索メモはそのまま公開・統合せず、確認層または判断文書を経由する |
+| 外部公開・本番反映（Publication / Integration） | 研究者 / `pending` | 探索記録は研究者の明示承認がある場合に限り、分離された Exploration チャネルでのみ共有可（確認層へ昇格する場合は別の新規計画・新規 run を作成し、元の探索記録・run を改変・再実行・確認公開しない） |
 | 独立検証（Independent Verification） | 未実施 / `pending` | 確認層へ昇格する際に別コマンド・別担当者で再現確認する |

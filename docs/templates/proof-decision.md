@@ -10,10 +10,11 @@
 
 - ラインカード: `docs/lines/<line-id>.md`
 - 置き換え対象または関連判断: `docs/decisions/<adr>.md`（なければ「なし」）
-- メタデータ契約の 6 軸（固定値・分離管理）:
+- メタデータ契約の軸（固定値・独立管理）:
   - `document_state`: `draft` / `review` / `approved` / `superseded` / `archived`
   - `decision_state`: `proposed` / `accepted` / `rejected` / `superseded` / `not_applicable`
   - `run_state`: `completed` / `not_applicable`
+  - `run_mode`: `layer` および `run_state` とは独立に記録する（過去の記録等で欠落している場合は `unknown` のまま保持し、他軸から導出しない）
   - `evidence_class`: `lean_checked` / `paper_proof` / `finite_exhaustive` / `empirical` / `hypothesis`
   - `layer`: `confirmation`（仮説段階の証明スケッチや未確定案は `exploration`）
   - `record_category`: `research`

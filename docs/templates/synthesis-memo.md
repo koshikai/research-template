@@ -10,16 +10,17 @@
 
 - 対象ラインカード一覧: `docs/lines/<line-a>.md`, `docs/lines/<line-b>.md`
 - 関連する判断: `docs/decisions/<adr>.md`
-- メタデータ契約の 6 軸（固定値・分離管理）:
+- メタデータ契約の軸（固定値・独立管理）:
   - `document_state`: `draft` / `review` / `approved` / `superseded` / `archived`
   - `decision_state`: `proposed` / `accepted` / `rejected` / `superseded` / `not_applicable`
   - `run_state`: `completed` / `not_applicable`（参照する親 run の状態と分離して記す）
+  - `run_mode`: `layer` および `run_state` とは独立に記録する（過去の親 run 等で `run_mode` が欠落している場合は `unknown` のまま保持し、他軸から導出しない）
   - `evidence_class`: 各主張行に個別記載（混合主張へ文書レベルの一括 `exact` は禁止）
   - `layer`: `exploration` / `confirmation`（探索と確認が混在する場合は弱い側を明示し、主張表で層を分離する）
   - `record_category`: `research`
 - 統合元の親 run 一覧（`aggregation_parents`）:
-  - `run_id_1`（`layer`: ..., `run_state`: ...）
-  - `run_id_2`（`layer`: ..., `run_state`: ...）
+  - `run_id_1`（`layer`: ..., `run_state`: ..., `run_mode`: ... または `unknown`）
+  - `run_id_2`（`layer`: ..., `run_state`: ..., `run_mode`: ... または `unknown`）
 
 ## 結果
 
