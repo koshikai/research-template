@@ -42,11 +42,14 @@ FORBIDDEN_PATH_PREFIXES = (
     "outputs/",
     "raw/",
     "logs/",
+    "sandbox/",
     ".venv/",
     "dist/",
     "build/",
 )
 FORBIDDEN_SUFFIXES = frozenset({".html", ".htm", ".log", ".env", ".key", ".pem"})
+VALID_RUN_MODES = frozenset({"sandbox", "exploration", "confirmation", "unknown"})
+ALLOWED_CORPUS_TIERS = frozenset({"confirmation", "exploration"})
 SECRET_PATTERNS = (
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
@@ -62,6 +65,145 @@ ALLOWED_HUB_MODES = frozenset({"research", "fixture_demo"})
 
 class IntegrationContractError(ValueError):
     """Raised when an offline export, proof graph, or hub manifest violates contract."""
+
+
+@dataclass(frozen=True)
+class AdmissionDecision:
+    """Result of the shared pre-read/pre-export corpus admission check."""
+
+    admitted: bool
+    resolved_run_mode: str
+    target_corpus: str
+    errors: list[str]
+
+
+def _check_clean_path_only(path: str) -> None:
+    normalized = path.lstrip("./")
+    if not normalized or ".." in Path(normalized).parts or normalized.startswith("/"):
+        raise IntegrationContractError(f"Unsafe path in candidate: {path!r}")
+    for prefix in FORBIDDEN_PATH_PREFIXES:
+        if normalized.startswith(prefix) or f"/{prefix}" in normalized:
+            raise IntegrationContractError(
+                f"Excluded non-research path rejected from corpus: {path!r}"
+            )
+    suffix = Path(normalized).suffix.lower()
+    if suffix in FORBIDDEN_SUFFIXES or Path(normalized).name.startswith(".env"):
+        raise IntegrationContractError(
+            f"Forbidden file type rejected from corpus: {path!r}"
+        )
+
+
+def check_corpus_admission(
+    candidate: dict[str, Any],
+    *,
+    target_corpus: str = "confirmation",
+    allow_legacy_unknown: bool = True,
+    require_blob_hash: bool = False,
+    require_commit_sha: bool = True,
+) -> AdmissionDecision:
+    """Common pre-read/pre-export admission check for MathKB, Hub, and Static Views.
+
+    Rules:
+    - Called BEFORE reading candidate bodies or inserting into exports/summaries/search.
+    - Hard-excludes ``run_mode == 'sandbox'`` and sandbox markers/paths even if forged.
+    - Never infers ``run_mode`` from ``layer``; missing ``run_mode`` is ``'unknown'``.
+    - Keeps approved ``exploration`` strictly separated from ``confirmation``.
+    """
+    errors: list[str] = []
+    if target_corpus not in ALLOWED_CORPUS_TIERS:
+        return AdmissionDecision(
+            admitted=False,
+            resolved_run_mode="unknown",
+            target_corpus=target_corpus,
+            errors=[f"Invalid target_corpus: {target_corpus!r}"],
+        )
+    if not isinstance(candidate, dict):
+        return AdmissionDecision(
+            admitted=False,
+            resolved_run_mode="unknown",
+            target_corpus=target_corpus,
+            errors=["Candidate metadata must be an object"],
+        )
+
+    raw_mode = candidate.get("run_mode")
+    if raw_mode is None:
+        resolved_mode = "unknown"
+    elif not isinstance(raw_mode, str) or raw_mode not in VALID_RUN_MODES:
+        errors.append(f"Malformed or forged run_mode metadata: {raw_mode!r}")
+        resolved_mode = "unknown"
+    else:
+        resolved_mode = raw_mode
+
+    if resolved_mode == "sandbox" or candidate.get("sandbox_id") is not None:
+        errors.append(
+            "Sandbox records are permanently excluded from corpus exports, "
+            "summaries, search indices, and aggregates."
+        )
+
+    if target_corpus == "confirmation":
+        if resolved_mode == "exploration":
+            errors.append(
+                "Exploration records must use the separate exploration channel "
+                "and cannot enter the confirmation corpus/index/aggregates."
+            )
+        elif resolved_mode == "unknown" and not allow_legacy_unknown:
+            errors.append(
+                "Legacy unknown run_mode is not allowed when strict confirmation "
+                "mode is required."
+            )
+    elif target_corpus == "exploration":
+        if resolved_mode != "exploration":
+            errors.append(
+                f"Exploration channel requires explicit run_mode='exploration', "
+                f"got {resolved_mode!r}"
+            )
+
+    category = candidate.get("record_category", "research")
+    if category != "research":
+        errors.append(
+            f"Non-research category {category!r} cannot enter corpus "
+            f"(path={candidate.get('path')!r}); use operations catalog instead."
+        )
+
+    if candidate.get("approved") is not True:
+        errors.append(
+            f"Unapproved record rejected from corpus: {candidate.get('path')!r}"
+        )
+
+    rel_path = candidate.get("path")
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        errors.append("Candidate metadata requires non-empty string path")
+    else:
+        try:
+            _check_clean_path_only(rel_path)
+        except IntegrationContractError as exc:
+            errors.append(str(exc))
+
+    commit_sha = candidate.get("commit_sha") or candidate.get("source_sha")
+    if require_commit_sha:
+        if not isinstance(commit_sha, str) or not HEX40_RE.match(commit_sha):
+            errors.append(
+                f"Candidate requires pinned 40-char lowercase hex commit_sha: "
+                f"{commit_sha!r}"
+            )
+
+    blob_sha = candidate.get("expected_blob_sha256") or candidate.get("blob_sha256")
+    if require_blob_hash or target_corpus == "exploration":
+        if not isinstance(blob_sha, str) or not HEX64_RE.match(blob_sha):
+            errors.append(
+                f"Candidate requires verified 64-char blob_sha256 (got {blob_sha!r})"
+            )
+    elif blob_sha is not None and (
+        not isinstance(blob_sha, str) or not HEX64_RE.match(blob_sha)
+    ):
+        errors.append(f"Malformed blob_sha256: {blob_sha!r}")
+
+    return AdmissionDecision(
+        admitted=not errors,
+        resolved_run_mode=resolved_mode,
+        target_corpus=target_corpus,
+        errors=errors,
+    )
 
 
 def classify_document_kind(path: str) -> str:
@@ -97,19 +239,7 @@ def hash_body(body: str) -> str:
 
 
 def _check_clean_research_path_and_body(path: str, body: str) -> None:
-    normalized = path.lstrip("./")
-    if ".." in Path(normalized).parts or normalized.startswith("/"):
-        raise IntegrationContractError(f"Unsafe path in allowlist: {path!r}")
-    for prefix in FORBIDDEN_PATH_PREFIXES:
-        if normalized.startswith(prefix) or f"/{prefix}" in normalized:
-            raise IntegrationContractError(
-                f"Excluded non-research path rejected from corpus: {path!r}"
-            )
-    suffix = Path(normalized).suffix.lower()
-    if suffix in FORBIDDEN_SUFFIXES or Path(normalized).name.startswith(".env"):
-        raise IntegrationContractError(
-            f"Forbidden file type rejected from corpus: {path!r}"
-        )
+    _check_clean_path_only(path)
     for pattern in SECRET_PATTERNS:
         if pattern.search(body):
             raise IntegrationContractError(
@@ -144,35 +274,33 @@ def _git_show_blob(repo_root: Path, commit_sha: str, rel_path: str) -> bytes:
     return blob.stdout
 
 
-def export_mathkb_jsonl(
+def _export_corpus_jsonl(
     allowlist: list[dict[str, Any]],
     output_path: Path,
     *,
     repo_roots: dict[str, Path],
+    target_corpus: str,
+    allow_legacy_unknown: bool,
 ) -> list[dict[str, Any]]:
-    """Export approved research Markdown records at pinned SHAs to MathKB JSONL.
-
-    Only ``record_category == "research"`` entries with ``approved == True`` are
-    exported. Operations/template catalogs must use ``export_operations_catalog``.
-    """
     records: list[dict[str, Any]] = []
     for entry in allowlist:
+        decision = check_corpus_admission(
+            entry,
+            target_corpus=target_corpus,
+            allow_legacy_unknown=allow_legacy_unknown,
+            require_blob_hash=(target_corpus == "exploration"),
+            require_commit_sha=True,
+        )
+        if not decision.admitted:
+            raise IntegrationContractError("; ".join(decision.errors))
+
         repo = entry.get("repo")
         commit_sha = entry.get("commit_sha")
         rel_path = entry.get("path")
-        category = entry.get("record_category")
-        approved = entry.get("approved")
-        expected_blob_sha = entry.get("expected_blob_sha256")
+        expected_blob_sha = entry.get("expected_blob_sha256") or entry.get(
+            "blob_sha256"
+        )
 
-        if category != "research":
-            raise IntegrationContractError(
-                f"Non-research category {category!r} cannot enter MathKB research "
-                f"corpus (path={rel_path!r}); use operations catalog instead."
-            )
-        if approved is not True:
-            raise IntegrationContractError(
-                f"Unapproved record rejected from MathKB corpus: {repo}:{rel_path}"
-            )
         if not isinstance(repo, str) or repo not in repo_roots:
             raise IntegrationContractError(f"Unknown repository in allowlist: {repo!r}")
         if not isinstance(commit_sha, str) or not isinstance(rel_path, str):
@@ -197,6 +325,8 @@ def export_mathkb_jsonl(
                 "blob_sha256": actual_sha,
                 "title": extract_h1_title(body, rel_path),
                 "kind": classify_document_kind(rel_path),
+                "run_mode": decision.resolved_run_mode,
+                "corpus_tier": target_corpus,
                 "body": body,
             }
         )
@@ -205,6 +335,48 @@ def export_mathkb_jsonl(
     lines = [json.dumps(rec, ensure_ascii=False) for rec in records]
     output_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return records
+
+
+def export_mathkb_jsonl(
+    allowlist: list[dict[str, Any]],
+    output_path: Path,
+    *,
+    repo_roots: dict[str, Path],
+) -> list[dict[str, Any]]:
+    """Export approved Confirmation/legacy research records at pinned SHAs to JSONL.
+
+    Runs the common admission check BEFORE reading blobs. Excludes Sandbox,
+    unapproved, malformed, and Exploration records (which must use
+    ``export_exploration_mathkb_jsonl``). Legacy entries without ``run_mode`` are
+    recorded as ``run_mode='unknown'`` without inferring from ``layer``.
+    """
+    return _export_corpus_jsonl(
+        allowlist,
+        output_path,
+        repo_roots=repo_roots,
+        target_corpus="confirmation",
+        allow_legacy_unknown=True,
+    )
+
+
+def export_exploration_mathkb_jsonl(
+    allowlist: list[dict[str, Any]],
+    output_path: Path,
+    *,
+    repo_roots: dict[str, Path],
+) -> list[dict[str, Any]]:
+    """Export approved Exploration records to an explicitly separate JSONL channel.
+
+    Requires ``run_mode == 'exploration'``, pinned 40-char ``commit_sha``, verified
+    ``expected_blob_sha256``, and ``approved == True``.
+    """
+    return _export_corpus_jsonl(
+        allowlist,
+        output_path,
+        repo_roots=repo_roots,
+        target_corpus="exploration",
+        allow_legacy_unknown=False,
+    )
 
 
 def export_operations_catalog(
@@ -341,25 +513,29 @@ def _statement_id(doc_key: str, body_hash: str, local_id: str) -> str:
 
 
 class OfflineMockMcp:
-    """Read-only offline mock matching MathKB search/get/proof-dependency shapes."""
+    """Read-only offline mock matching MathKB search/get/proof-dependency shapes.
+
+    Confirmation (plus legacy ``unknown``) and approved ``exploration`` indices are
+    kept strictly separated. Sandbox and malformed records are rejected before indexing.
+    """
 
     def __init__(
         self,
         documents: list[dict[str, Any]],
         reviews: list[dict[str, Any]] | None = None,
+        *,
+        exploration_documents: list[dict[str, Any]] | None = None,
     ) -> None:
         self.adapter_mode = "offline_readonly_mock"
         self._docs: dict[str, dict[str, Any]] = {}
+        self._exploration_docs: dict[str, dict[str, Any]] = {}
+
         for doc in documents:
-            doc_key = str(doc["doc_key"])
-            body = str(doc["body"])
-            expected = doc.get("blob_sha256")
-            actual = hash_body(body)
-            if expected is not None and expected != actual:
-                raise IntegrationContractError(
-                    f"Mock document body hash mismatch for {doc_key}"
-                )
-            self._docs[doc_key] = {**doc, "blob_sha256": actual}
+            self._ingest_doc(doc, target_corpus="confirmation", bucket=self._docs)
+        for doc in exploration_documents or []:
+            self._ingest_doc(
+                doc, target_corpus="exploration", bucket=self._exploration_docs
+            )
 
         self._reviews: dict[str, dict[str, Any]] = {}
         for review in reviews or []:
@@ -371,12 +547,54 @@ class OfflineMockMcp:
             validate_proof_review(self._docs[doc_key]["body"], review)
             self._reviews[doc_key] = review
 
-    def search_documents(
-        self, query: str, *, kind: str | None = None
+    @staticmethod
+    def _ingest_doc(
+        doc: dict[str, Any],
+        *,
+        target_corpus: str,
+        bucket: dict[str, dict[str, Any]],
+    ) -> None:
+        candidate = {
+            **doc,
+            "record_category": doc.get("record_category", "research"),
+            "approved": doc.get("approved", True),
+        }
+        decision = check_corpus_admission(
+            candidate,
+            target_corpus=target_corpus,
+            allow_legacy_unknown=(target_corpus == "confirmation"),
+            require_blob_hash=(target_corpus == "exploration"),
+            require_commit_sha=(target_corpus == "exploration"),
+        )
+        if not decision.admitted:
+            raise IntegrationContractError("; ".join(decision.errors))
+
+        doc_key = str(doc["doc_key"])
+        body = str(doc["body"])
+        _check_clean_research_path_and_body(str(doc["path"]), body)
+        expected = doc.get("blob_sha256")
+        actual = hash_body(body)
+        if expected is not None and expected != actual:
+            raise IntegrationContractError(
+                f"Mock document body hash mismatch for {doc_key}"
+            )
+        bucket[doc_key] = {
+            **doc,
+            "blob_sha256": actual,
+            "run_mode": decision.resolved_run_mode,
+            "corpus_tier": target_corpus,
+        }
+
+    def _search_bucket(
+        self,
+        bucket: dict[str, dict[str, Any]],
+        query: str,
+        *,
+        kind: str | None = None,
     ) -> list[dict[str, Any]]:
         needle = query.lower()
         hits: list[dict[str, Any]] = []
-        for doc in self._docs.values():
+        for doc in bucket.values():
             if kind is not None and doc.get("kind") != kind:
                 continue
             haystack = f"{doc.get('title', '')}\n{doc.get('body', '')}".lower()
@@ -389,12 +607,30 @@ class OfflineMockMcp:
                         "commit_sha": doc.get("commit_sha"),
                         "title": doc.get("title"),
                         "kind": doc.get("kind"),
+                        "run_mode": doc.get("run_mode", "unknown"),
+                        "corpus_tier": doc.get("corpus_tier"),
                     }
                 )
         return sorted(hits, key=lambda item: item["doc_key"])
 
+    def search_documents(
+        self, query: str, *, kind: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Search the Confirmation (and legacy unknown) index only."""
+        return self._search_bucket(self._docs, query, kind=kind)
+
+    def search_exploration_documents(
+        self, query: str, *, kind: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Search the separate approved Exploration index only."""
+        return self._search_bucket(self._exploration_docs, query, kind=kind)
+
     def get_document(self, doc_key: str) -> dict[str, Any] | None:
         doc = self._docs.get(doc_key)
+        return dict(doc) if doc is not None else None
+
+    def get_exploration_document(self, doc_key: str) -> dict[str, Any] | None:
+        doc = self._exploration_docs.get(doc_key)
         return dict(doc) if doc is not None else None
 
     def list_proof_statements(self, doc_key: str) -> list[dict[str, Any]]:
@@ -483,6 +719,90 @@ def _validate_hub_path(path: str, *, mode: str, role: str, errors: list[str]) ->
             errors.append(f"Secret-like path rejected in Hub {role}: {path}")
 
 
+def _validate_hub_sources(sources: Any, *, mode: str, errors: list[str]) -> None:
+    if not isinstance(sources, list) or not sources:
+        errors.append("Hub manifest requires non-empty sources list")
+        return
+    for item in sources:
+        path = str(item.get("path", ""))
+        _validate_hub_path(path, mode=mode, role="source", errors=errors)
+        raw_mode = item.get("run_mode")
+        if raw_mode is not None and (
+            not isinstance(raw_mode, str) or raw_mode not in VALID_RUN_MODES
+        ):
+            errors.append(f"Source {path} has malformed run_mode: {raw_mode!r}")
+        elif raw_mode == "sandbox" or item.get("sandbox_id") is not None:
+            errors.append(f"Sandbox record rejected from Hub sources: {path}")
+        elif raw_mode == "exploration":
+            errors.append(
+                f"Exploration record {path} must be placed in separate "
+                "exploration_sources, not confirmation sources"
+            )
+        ext = Path(path).suffix.lower()
+        if ext in DERIVED_HUB_EXTENSIONS:
+            errors.append(f"HTML cannot be an authoritative source: {path}")
+        elif ext not in AUTHORITATIVE_HUB_EXTENSIONS:
+            errors.append(f"Unsupported authoritative extension for {path}: {ext}")
+        sha = item.get("source_sha")
+        if not isinstance(sha, str) or not HEX40_RE.match(sha):
+            errors.append(f"Source {path} requires 40-char pinned source_sha")
+        blob_sha = item.get("blob_sha256")
+        if not isinstance(blob_sha, str) or not HEX64_RE.match(blob_sha):
+            errors.append(f"Source {path} requires 64-char blob_sha256")
+
+
+def _validate_hub_aggregates(aggregates: Any, *, mode: str, errors: list[str]) -> None:
+    if not isinstance(aggregates, list):
+        errors.append("Hub manifest requires selected_aggregates list")
+        return
+    for agg in aggregates:
+        path = str(agg.get("path", ""))
+        _validate_hub_path(path, mode=mode, role="selected_aggregate", errors=errors)
+        agg_mode = agg.get("run_mode")
+        if agg_mode is not None and (
+            not isinstance(agg_mode, str) or agg_mode not in VALID_RUN_MODES
+        ):
+            errors.append(
+                f"Selected aggregate {path} has malformed run_mode: {agg_mode!r}"
+            )
+        elif agg_mode == "sandbox" or agg.get("sandbox_id") is not None:
+            errors.append(f"Sandbox record rejected from selected_aggregates: {path}")
+        elif agg_mode == "exploration":
+            errors.append(
+                f"Exploration record {path} cannot enter confirmation "
+                "selected_aggregates"
+            )
+        ext = Path(path).suffix.lower()
+        if ext not in {".csv", ".json"}:
+            errors.append(f"Selected aggregate must be CSV or JSON: {path}")
+
+
+def _validate_hub_exploration_sources(
+    exploration_sources: Any, *, mode: str, errors: list[str]
+) -> None:
+    if exploration_sources is None:
+        return
+    if not isinstance(exploration_sources, list):
+        errors.append("Hub manifest exploration_sources must be a list")
+        return
+    for item in exploration_sources:
+        path = str(item.get("path", ""))
+        _validate_hub_path(path, mode=mode, role="exploration_source", errors=errors)
+        decision = check_corpus_admission(
+            {
+                **item,
+                "commit_sha": item.get("commit_sha") or item.get("source_sha"),
+                "record_category": item.get("record_category", "research"),
+            },
+            target_corpus="exploration",
+            allow_legacy_unknown=False,
+            require_blob_hash=True,
+            require_commit_sha=True,
+        )
+        if not decision.admitted:
+            errors.extend(decision.errors)
+
+
 def validate_hub_manifest(
     manifest: dict[str, Any], *, mode: str = "research"
 ) -> HubManifestReport:
@@ -501,66 +821,85 @@ def validate_hub_manifest(
     if manifest.get("derived_html_policy") != "derived_never_authoritative":
         errors.append("Hub manifest must declare derived_html_policy")
 
-    sources = manifest.get("sources")
-    if not isinstance(sources, list) or not sources:
-        errors.append("Hub manifest requires non-empty sources list")
-    else:
-        for item in sources:
-            path = str(item.get("path", ""))
-            _validate_hub_path(path, mode=mode, role="source", errors=errors)
-            ext = Path(path).suffix.lower()
-            if ext in DERIVED_HUB_EXTENSIONS:
-                errors.append(f"HTML cannot be an authoritative source: {path}")
-            elif ext not in AUTHORITATIVE_HUB_EXTENSIONS:
-                errors.append(f"Unsupported authoritative extension for {path}: {ext}")
-            sha = item.get("source_sha")
-            if not isinstance(sha, str) or not HEX40_RE.match(sha):
-                errors.append(f"Source {path} requires 40-char pinned source_sha")
-            blob_sha = item.get("blob_sha256")
-            if not isinstance(blob_sha, str) or not HEX64_RE.match(blob_sha):
-                errors.append(f"Source {path} requires 64-char blob_sha256")
-
-    aggregates = manifest.get("selected_aggregates")
-    if not isinstance(aggregates, list):
-        errors.append("Hub manifest requires selected_aggregates list")
-    else:
-        for agg in aggregates:
-            path = str(agg.get("path", ""))
-            _validate_hub_path(
-                path, mode=mode, role="selected_aggregate", errors=errors
-            )
-            ext = Path(path).suffix.lower()
-            if ext not in {".csv", ".json"}:
-                errors.append(f"Selected aggregate must be CSV or JSON: {path}")
-
+    _validate_hub_sources(manifest.get("sources"), mode=mode, errors=errors)
+    _validate_hub_aggregates(
+        manifest.get("selected_aggregates"), mode=mode, errors=errors
+    )
+    _validate_hub_exploration_sources(
+        manifest.get("exploration_sources"), mode=mode, errors=errors
+    )
     return HubManifestReport(ok=not errors, errors=errors)
 
 
-def build_researcher_hub_view(
+def build_researcher_hub_view(  # noqa: PLR0913
     manifest: dict[str, Any],
     *,
     proof_states: list[dict[str, Any]],
     experiments: list[dict[str, Any]],
+    exploration_experiments: list[dict[str, Any]] | None = None,
     filter_layer: str | None = None,
     mode: str = "research",
 ) -> dict[str, Any]:
-    """Build offline data contract demo for researcher entry/changes/proofs/filters."""
+    """Build offline data contract demo with Confirmation/Exploration separation.
+
+    Rejects Sandbox records everywhere and never infers ``run_mode`` from ``layer``.
+    """
     validation = validate_hub_manifest(manifest, mode=mode)
     if not validation.ok:
         raise IntegrationContractError(
             f"Invalid Hub manifest: {'; '.join(validation.errors)}"
         )
-    filtered_experiments = [
-        exp
-        for exp in experiments
-        if filter_layer is None or exp.get("layer") == filter_layer
-    ]
+
+    validated_experiments: list[dict[str, Any]] = []
+    for exp in experiments:
+        raw_mode = exp.get("run_mode")
+        if raw_mode is not None and (
+            not isinstance(raw_mode, str) or raw_mode not in VALID_RUN_MODES
+        ):
+            raise IntegrationContractError(
+                f"Malformed run_mode in Hub experiment: {raw_mode!r}"
+            )
+        if raw_mode == "sandbox" or exp.get("sandbox_id") is not None:
+            raise IntegrationContractError(
+                "Sandbox records cannot enter Research Hub views."
+            )
+        if raw_mode == "exploration":
+            raise IntegrationContractError(
+                "Exploration records must be passed via exploration_experiments "
+                "to stay separated from confirmation experiments."
+            )
+        normalized_exp = {
+            **exp,
+            "run_mode": raw_mode if raw_mode is not None else "unknown",
+        }
+        if filter_layer is None or normalized_exp.get("layer") == filter_layer:
+            validated_experiments.append(normalized_exp)
+
+    validated_exploration: list[dict[str, Any]] = []
+    for exp in exploration_experiments or []:
+        decision = check_corpus_admission(
+            {
+                **exp,
+                "commit_sha": exp.get("commit_sha") or exp.get("source_sha"),
+                "record_category": exp.get("record_category", "research"),
+            },
+            target_corpus="exploration",
+            allow_legacy_unknown=False,
+            require_blob_hash=True,
+            require_commit_sha=True,
+        )
+        if not decision.admitted:
+            raise IntegrationContractError("; ".join(decision.errors))
+        validated_exploration.append({**exp, "run_mode": "exploration"})
+
     return {
         "schema_version": 1,
         "mode": "offline_data_contract_demo_no_prod_ui",
         "entry": manifest.get("entry"),
         "recent_changes": list(manifest.get("recent_changes", [])),
         "proof_states": list(proof_states),
-        "experiments": filtered_experiments,
+        "experiments": validated_experiments,
+        "exploration_views": validated_exploration,
+        "exploration_sources": list(manifest.get("exploration_sources", [])),
         "selected_aggregates": list(manifest.get("selected_aggregates", [])),
     }

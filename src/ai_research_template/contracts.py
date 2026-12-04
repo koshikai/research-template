@@ -4,6 +4,7 @@ Orthogonal axes are kept strictly separate:
 - ``DocumentState``: editorial lifecycle of a Markdown record
 - ``DecisionState``: ADR decision lifecycle
 - ``RunState``: execution lifecycle of a referenced run
+- ``RunMode``: execution mode (sandbox/exploration/confirmation/unknown)
 - ``EvidenceClass``: fine-grained epistemic class of a claim
 - ``ResearchLayer``: ``exploration`` vs ``confirmation`` (research iteration layer)
 - ``RecordCategory``: corpus admission category (``research``, ``template``, ...)
@@ -57,6 +58,13 @@ class RunState(StrEnum):
     FAILED = "failed"
     COMPLETED = "completed"
     NOT_APPLICABLE = "not_applicable"
+
+
+class RunMode(StrEnum):
+    SANDBOX = "sandbox"
+    EXPLORATION = "exploration"
+    CONFIRMATION = "confirmation"
+    UNKNOWN = "unknown"
 
 
 class EvidenceClass(StrEnum):
@@ -313,6 +321,18 @@ def validate_document_contract(
     _check_enum(
         contract.get("record_category"), RecordCategory, "record_category", errors
     )
+
+    if "run_mode" in contract and contract.get("run_mode") is not None:
+        rm = _check_enum(contract.get("run_mode"), RunMode, "run_mode", errors)
+        if rm == RunMode.SANDBOX:
+            if contract.get("document_state") == DocumentState.APPROVED.value:
+                errors.append(
+                    "Sandbox run_mode records cannot have document_state='approved'"
+                )
+            if contract.get("record_category") == RecordCategory.RESEARCH.value:
+                errors.append(
+                    "Sandbox run_mode records cannot enter record_category='research'"
+                )
 
     # source_sha and executing_commit are distinct fields with distinct semantics.
     # Equal values are valid when execution and recording happened on the same commit.

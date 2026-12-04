@@ -26,6 +26,7 @@ STATE_FILENAME = "state.json"
 LOCK_FILENAME = ".run.lock"
 IMMUTABILITY_SCOPE = "api_enforced_not_os_root"
 RUN_STATES = frozenset({"incomplete", "failed", "completed"})
+RUN_MODES = frozenset({"sandbox", "exploration", "confirmation", "unknown"})
 _INTERNAL_FILES = frozenset({MANIFEST_FILENAME, STATE_FILENAME, LOCK_FILENAME})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -51,6 +52,7 @@ class ProvenanceOptions:
     backend: str | dict[str, Any] | None = None
     aggregation_parents: list[str] | None = None
     layer: str | None = None
+    run_mode: str | None = None
     external_dependencies: dict[str, Any] | None = None
 
 
@@ -66,12 +68,14 @@ class RunVerificationReport:
     checked_artifacts: int
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    run_mode: str = "unknown"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "run_dir": str(self.run_dir),
             "ok": self.ok,
             "run_state": self.run_state,
+            "run_mode": self.run_mode,
             "schema_version": self.schema_version,
             "compatibility_mode": self.compatibility_mode,
             "checked_artifacts": self.checked_artifacts,
@@ -578,6 +582,12 @@ def build_provenance(
             "aggregation_parents": list(opts.aggregation_parents or []),
         },
     }
+    if opts.run_mode is not None and opts.run_mode not in RUN_MODES:
+        raise ValueError(
+            f"Invalid run_mode: {opts.run_mode!r} (allowed: {sorted(RUN_MODES)})"
+        )
+    if opts.run_mode is not None:
+        provenance["run_mode"] = opts.run_mode
     if opts.external_dependencies is not None:
         provenance["external_dependencies"] = dict(opts.external_dependencies)
     return provenance
@@ -777,6 +787,15 @@ def complete_run_guarded(
         inventory = _collect_artifact_inventory(canonical_dir)
         finished_utc = datetime.now(UTC).isoformat()
 
+        raw_run_mode = provenance.get("run_mode")
+        if raw_run_mode is not None and (
+            not isinstance(raw_run_mode, str) or raw_run_mode not in RUN_MODES
+        ):
+            raise ValueError(
+                f"Invalid provenance run_mode: {raw_run_mode!r} "
+                f"(allowed: {sorted(RUN_MODES)})"
+            )
+
         manifest: dict[str, Any] = {
             **provenance,
             "schema_version": 2,
@@ -813,6 +832,8 @@ def complete_run_guarded(
             "finished_utc": finished_utc,
             "updated_utc": finished_utc,
         }
+        if raw_run_mode is not None:
+            updated_state["run_mode"] = raw_run_mode
         _atomic_write_json(canonical_dir / STATE_FILENAME, updated_state)
 
         for latest_link in _resolve_latest_targets(canonical_dir, state, explicit_root):
@@ -834,6 +855,14 @@ def fail_run(
         seal_run_handlers(canonical_dir)
         state = _read_state_unlocked(canonical_dir) or {}
         now_utc = datetime.now(UTC).isoformat()
+        raw_run_mode = provenance.get("run_mode")
+        if raw_run_mode is not None and (
+            not isinstance(raw_run_mode, str) or raw_run_mode not in RUN_MODES
+        ):
+            raise ValueError(
+                f"Invalid provenance run_mode: {raw_run_mode!r} "
+                f"(allowed: {sorted(RUN_MODES)})"
+            )
         failed_payload: dict[str, Any] = {
             **state,
             "schema_version": 2,
@@ -849,6 +878,8 @@ def fail_run(
             "git_dirty": provenance.get("git_dirty"),
             "source_sha": provenance.get("source_sha"),
         }
+        if raw_run_mode is not None:
+            failed_payload["run_mode"] = raw_run_mode
         target = canonical_dir / STATE_FILENAME
         _atomic_write_json(target, failed_payload)
         return target
@@ -1007,6 +1038,42 @@ def _scan_run_symlinks(canonical_dir: Path, errors: list[str]) -> None:
                 errors.append(f"Symlink detected inside run directory: {candidate}")
 
 
+def _extract_verified_run_mode(
+    manifest: dict[str, Any] | None,
+    state: dict[str, Any] | None,
+    errors: list[str],
+) -> str:
+    """Read explicit run_mode without inferring from layer; reject malformed values."""
+    manifest_mode = manifest.get("run_mode") if manifest is not None else None
+    state_mode = state.get("run_mode") if state is not None else None
+
+    if manifest_mode is not None and (
+        not isinstance(manifest_mode, str) or manifest_mode not in RUN_MODES
+    ):
+        errors.append(f"Malformed run_mode in manifest.json: {manifest_mode!r}")
+        return "unknown"
+    if state_mode is not None and (
+        not isinstance(state_mode, str) or state_mode not in RUN_MODES
+    ):
+        errors.append(f"Malformed run_mode in state.json: {state_mode!r}")
+        return "unknown"
+    if (
+        manifest_mode is not None
+        and state_mode is not None
+        and manifest_mode != state_mode
+    ):
+        errors.append(
+            f"state.json run_mode ({state_mode!r}) contradicts "
+            f"manifest.json run_mode ({manifest_mode!r})"
+        )
+        return "unknown"
+    if isinstance(manifest_mode, str):
+        return manifest_mode
+    if isinstance(state_mode, str):
+        return state_mode
+    return "unknown"
+
+
 def _finalize_manifest_report(
     canonical_dir: Path,
     manifest: dict[str, Any],
@@ -1014,6 +1081,7 @@ def _finalize_manifest_report(
     errors: list[str],
     warnings: list[str],
 ) -> RunVerificationReport:
+    resolved_run_mode = _extract_verified_run_mode(manifest, state, errors)
     schema_version = manifest.get("schema_version")
     is_v1 = schema_version == 1 or (
         schema_version is None and "artifacts" not in manifest
@@ -1065,6 +1133,7 @@ def _finalize_manifest_report(
         checked_artifacts=checked,
         errors=errors,
         warnings=warnings,
+        run_mode=resolved_run_mode,
     )
 
 
@@ -1104,6 +1173,7 @@ def verify_run(output_dir: Path) -> RunVerificationReport:
         errors.append(f"Invalid state.json: {exc}")
 
     if not manifest_path.exists():
+        resolved_run_mode = _extract_verified_run_mode(None, state, errors)
         run_state = (
             str(state.get("run_state", "incomplete"))
             if state is not None
@@ -1124,6 +1194,7 @@ def verify_run(output_dir: Path) -> RunVerificationReport:
             checked_artifacts=0,
             errors=errors,
             warnings=warnings,
+            run_mode=resolved_run_mode,
         )
 
     try:
@@ -1171,6 +1242,7 @@ def load_run(output_dir: Path) -> dict[str, Any]:
     return {
         "schema_version": report.schema_version,
         "compatibility_mode": report.compatibility_mode,
+        "run_mode": report.run_mode,
         "manifest": manifest,
         "params": params,
         "metrics": metrics,
