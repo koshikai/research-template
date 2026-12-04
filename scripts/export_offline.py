@@ -32,6 +32,11 @@ def main(argv: list[str] | None = None) -> int:
 
     hub = sub.add_parser("validate-hub", help="Validate Research Hub manifest JSON")
     hub.add_argument("--manifest", type=Path, required=True, help="Hub manifest JSON")
+    hub.add_argument(
+        "--mode",
+        default="research",
+        help="Validation mode: research (default) or fixture_demo",
+    )
 
     args = parser.parse_args(argv)
     if args.command == "export-mathkb":
@@ -52,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
-    report = validate_hub_manifest(manifest)
+    report = validate_hub_manifest(manifest, mode=args.mode)
     if not report.ok:
         for err in report.errors:
             print(f"ERROR: {err}", file=sys.stderr)

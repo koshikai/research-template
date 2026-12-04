@@ -1,10 +1,12 @@
 # AGENTS.md
 
-README と該当するラインカードを読み、現在の問い、作業範囲、関連する判断を確認する。
-研究の進め方は [README](README.md#実験) を参照する。
+[README](README.md)、[共通研究ルール](docs/common-rules.md)、および該当するラインカードを読み、現在の問い、作業範囲、関連する判断を確認する。
+研究の進め方は [README](README.md#実験) と [エージェント運用仕様](docs/specs/agent-operations.md) を参照する。
 
 - 共有する研究ロジックは `src/`、実行 CLI は `scripts/`、設定は `configs/` に置く。
-- 計画、結果、判断を記す文書では、コミットと個別の run ID を参照する。完了した run は保存し、再試行は別の run として扱う。
-- 指標には単位と分母を添え、証拠を exact、empirical、exploratory のいずれかで記す。検定していない比較は観測された差として報告する。
-- 保留したラインを再開するときは、ラインカードの再開条件を確認する。
-- コード変更後は `uv run --locked ty check` と `uv run --locked pytest` を実行する。整形は `uv run --locked ruff format src scripts tests` を使う。
+- 完了済み run（`manifest.json` 公開済み）へ API 経由で書き込まない。再試行は別 run ID または `resume_or_branch_run` で派生させる。
+- 指標には単位と分母を添え、証拠区分（`lean_checked` / `paper_proof` / `finite_exhaustive` / `empirical` / `hypothesis` と旧区分 `exact` / `empirical` / `exploratory`）を明記する。混合主張へ一括 `exact` を付けず、lint による証拠昇格を行わない。検定していない比較は観測された差として報告する。
+- 計画、結果、判断を記す文書では、出典の `source_sha` と実行時の `executing_commit` を独立して記録し、個別の run ID を参照する。
+- 1 worktree につき実装 writer は 1 つとし、開始・書き込み・コミット前に `owner.json` の有効性を確認する。科学的判断と `push` / 本番反映は研究者が所有する。
+- 未導入ツール（`maturin`, `lean`, `lake` 等）は未検証・`pending` と明記し、偽の lock・偽の証明済み表記・偽の計測値を書かない。
+- コード変更後は `uv run --locked ruff format --check src scripts tests`、`uv run --locked ruff check src scripts tests`、`uv run --locked ty check`、`uv run --locked pytest` を実行する。整形は `uv run --locked ruff format src scripts tests` を使う。

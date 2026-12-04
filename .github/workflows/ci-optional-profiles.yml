@@ -1,0 +1,55 @@
+name: Optional Profiles CI
+
+# 明示的な任意プロファイル検証用ワークフロー。
+# デフォルト CI（ci.yml）に Rust / maturin / Lean の導入負担を持ち込まない。
+on:
+  workflow_dispatch:
+    inputs:
+      run_rust_profile:
+        description: "Run generated pure Rust/Cargo profile tests"
+        required: false
+        default: true
+        type: boolean
+      run_ffi_profile:
+        description: "Opt-in maturin/PyO3 FFI check (not executed in default MVP)"
+        required: false
+        default: false
+        type: boolean
+      run_lean_profile:
+        description: "Opt-in Lean4/Lake check (not executed in default MVP)"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  rust-profile:
+    if: ${{ inputs.run_rust_profile }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv python install
+      - run: uv sync --locked
+      - name: Verify Rust toolchain and generated Rust/Python reference equality
+        run: |
+          rustc --version
+          cargo --version
+          uv run --locked pytest -v tests/test_profiles.py
+
+  ffi-profile-opt-in:
+    if: ${{ inputs.run_ffi_profile }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Disclose opt-in FFI status
+        run: |
+          echo "PyO3/maturin FFI smoke requires explicit opt-in with maturin installed."
+
+  lean-profile-opt-in:
+    if: ${{ inputs.run_lean_profile }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Disclose opt-in Lean4 status
+        run: |
+          echo "Lean4/Lake check requires explicit opt-in with elan/lake installed."

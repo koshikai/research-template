@@ -1,16 +1,44 @@
 # 研究の問い
 
+## 要約
+
+この記録の結論と適用範囲を 1〜2 文で書く。
+
+## 問い
+
 - ラインカードと関連する判断へのリンク
-- 証拠の区分（exact / empirical / exploratory）
+- メタデータ契約の 6 軸:
+  - `document_state`: `draft` / `review` / `approved` / `superseded` / `archived`
+  - `decision_state`: `proposed` / `accepted` / `rejected` / `superseded` / `not_applicable`
+  - `run_state`: `incomplete` / `failed` / `completed` / `not_applicable`
+  - `evidence_class`: `lean_checked` / `paper_proof` / `finite_exhaustive` / `empirical` / `hypothesis`（旧区分 `exact` / `empirical` / `exploratory` との対応は主張ごとに記す。混合主張へ一括 `exact` は付けない）
+  - `layer`: `exploration` / `confirmation`
+  - `record_category`: `research`
 - 比較対象、対象範囲、評価指標、単位、分母
-- 設定、独立 seed、停止条件、判断基準。該当しない項目は理由を書く
+- 設定、独立 seed、停止条件、判定条件。該当しない項目は理由を書く
 
 ## 結果
 
-| 指標 | 値 | 単位・分母 | run ID と保存先 |
-| --- | --- | --- | --- |
+| 主張 ID | 指標 | 値 | 単位・分母 | 証拠区分 | run ID と保存先 |
+| --- | --- | --- | --- | --- | --- |
 
-計画との差、失敗や打ち切り、結果を適用できる範囲を書く。
+計画との差、失敗や打ち切り、検定していない比較（観測された差）を明記する。
+
+## 意味
+
+結果から言えることと、次の判断への影響を書く。
+
+## 限界
+
+有限範囲、未形式化、未検定、サンプル数などの制約を書く。
+
+## 再現方法
+
+実行コマンド、設定ファイル、依存ロック、`executing_commit`（40 桁 SHA）を記す。
+
+## 出典
+
+参照した文書・データの `source_sha`（40 桁 SHA。同一コミット記録なら `executing_commit` と同値でよい）と固定リンクを書く。自己 SHA は本文に埋め込まない。
 
 ## 判断
 

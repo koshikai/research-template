@@ -7,19 +7,23 @@ import logging
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 
+from ai_research_template import run_integrity as ri
 from ai_research_template.run_integrity import (
     IMMUTABILITY_SCOPE,
     MANIFEST_FILENAME,
+    STATE_FILENAME,
     ProvenanceOptions,
     RunGuardedFileHandler,
     RunImmutabilityError,
     RunPathError,
     RunVerificationError,
     fail_run,
+    initialize_run_state,
     load_run,
     resume_or_branch_run,
     run_lock,
@@ -323,7 +327,14 @@ def test_concurrency_writer_vs_completer_preserves_integrity(tmp_path: Path) -> 
     assert not errors
     report = verify_run(run_dir)
     assert report.ok, f"Concurrent completion broke integrity: {report.errors}"
-    assert immut_hits >= 0
+    # Post-completion writes from every writer must now deterministically fail
+    for idx in (1, 2, 3):
+        with pytest.raises(RunImmutabilityError):
+            save_artifact(run_dir, f"post_{idx}.txt", "blocked")
+        with pytest.raises(RunImmutabilityError):
+            logger.info("post %d blocked", idx)
+        immut_hits += 2
+    assert immut_hits >= 6
 
 
 def test_resume_or_branch_run_semantics(tmp_path: Path) -> None:
@@ -465,3 +476,196 @@ def test_v2_manifest_structural_contradictions_are_rejected(tmp_path: Path) -> N
     r_sha = verify_run(run_dir)
     assert not r_sha.ok
     assert r_sha.compatibility_mode == "v2_invalid"
+
+    # 4. Path escape or undeclared params/metrics in v2 manifest must be rejected
+    bad_params = {**original, "params": "../../etc/passwd"}
+    manifest_path.write_text(json.dumps(bad_params), encoding="utf-8")
+    r_esc = verify_run(run_dir)
+    assert not r_esc.ok
+    assert r_esc.compatibility_mode == "v2_invalid"
+    with pytest.raises(RunVerificationError):
+        load_run(run_dir)
+
+    undeclared = {**original, "metrics": "other_metrics.json"}
+    manifest_path.write_text(json.dumps(undeclared), encoding="utf-8")
+    r_undec = verify_run(run_dir)
+    assert not r_undec.ok
+    assert any("must be declared in artifacts" in err for err in r_undec.errors)
+
+
+def test_single_commit_point_stale_incomplete_state_recovery_and_failed_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audit #1: crash between manifest os.link and state.json update stays readable."""
+    run_dir = prepare_output_dir("exp_crash", tmp_path, "2026-12-04_122500")
+    save_params({"k": 1}, run_dir)
+    save_results({"v": 2}, run_dir)
+
+    real_atomic_json = ri._atomic_write_json
+
+    def crash_on_state(target: Path, payload: dict, *, indent: int = 2) -> None:
+        if target.name == STATE_FILENAME and payload.get("run_state") == "completed":
+            raise OSError("simulated crash after manifest os.link")
+        real_atomic_json(target, payload, indent=indent)
+
+    monkeypatch.setattr(ri, "_atomic_write_json", crash_on_state)
+    with pytest.raises(OSError, match="simulated crash"):
+        complete_run(run_dir, {"git_commit": "a" * 40})
+
+    # manifest.json is published while state.json remained 'incomplete'
+    assert (run_dir / MANIFEST_FILENAME).is_file()
+    state_on_disk = json.loads((run_dir / STATE_FILENAME).read_text(encoding="utf-8"))
+    assert state_on_disk["run_state"] == "incomplete"
+
+    # verify_run and load_run recover read-only with warning; mutations stay blocked
+    report = verify_run(run_dir)
+    assert report.ok, report.errors
+    assert report.compatibility_mode == "v2_verified"
+    assert any("stale ('incomplete')" in w for w in report.warnings)
+    loaded = load_run(run_dir)
+    assert loaded["metrics"]["v"] == 2
+    with pytest.raises(RunImmutabilityError):
+        save_params({"k": 99}, run_dir)
+
+    # Contradictory failed state alongside manifest.json MUST still be rejected
+    (run_dir / STATE_FILENAME).write_text(
+        json.dumps({"run_state": "failed"}), encoding="utf-8"
+    )
+    contradictory = verify_run(run_dir)
+    assert not contradictory.ok
+    assert contradictory.compatibility_mode == "v2_invalid"
+    assert any("contradicts published manifest" in err for err in contradictory.errors)
+
+
+def test_failed_precheck_in_complete_run_does_not_seal_incomplete_logger(
+    tmp_path: Path,
+) -> None:
+    """Audit #2: missing metrics.json must leave incomplete run's logger usable."""
+    run_dir = prepare_output_dir("exp_retry_log", tmp_path, "2026-12-04_122600")
+    logger = setup_logger(run_dir, name=f"retry_{run_dir.name}")
+    logger.info("before failed complete")
+    save_params({"x": 1}, run_dir)
+
+    with pytest.raises(FileNotFoundError):
+        complete_run(run_dir, {"git_commit": "b" * 40})
+
+    # Logger must still accept writes because run is still incomplete
+    logger.info("still writable after failed complete")
+    save_results({"y": 2}, run_dir)
+    complete_run(run_dir, {"git_commit": "b" * 40})
+
+    log_text = (run_dir / "logs" / "experiment.log").read_text(encoding="utf-8")
+    assert "still writable after failed complete" in log_text
+    assert verify_run(run_dir).ok
+    with pytest.raises(RunImmutabilityError):
+        logger.info("sealed only after actual publication")
+
+
+def test_direct_init_state_handler_and_symlink_state_guards(tmp_path: Path) -> None:
+    """Audit #3: close direct initialize_run_state, handler init, and symlink state."""
+    completed = _complete_sample_run(tmp_path)
+    with pytest.raises(RunImmutabilityError):
+        initialize_run_state(completed, output_root=tmp_path, experiment_name="exp_a")
+
+    with pytest.raises(RunImmutabilityError):
+        RunGuardedFileHandler(completed, completed / "logs" / "sneaky.log")
+
+    incomplete = prepare_output_dir("exp_guard", tmp_path)
+    with pytest.raises(RunImmutabilityError):
+        initialize_run_state(
+            incomplete, output_root=tmp_path, experiment_name="exp_guard"
+        )
+    with pytest.raises(RunPathError):
+        RunGuardedFileHandler(incomplete, tmp_path / "outside.log")
+
+    # Symlink state.json must be rejected by setup_logger
+    bad_dir = tmp_path / "symlink_state_run"
+    bad_dir.mkdir()
+    target_state = tmp_path / "fake_state.json"
+    target_state.write_text('{"run_state": "incomplete"}', encoding="utf-8")
+    (bad_dir / STATE_FILENAME).symlink_to(target_state)
+    with pytest.raises(RunPathError):
+        setup_logger(bad_dir, name=f"sym_{bad_dir.name}")
+
+
+def test_cross_process_flock_serializes_completion_and_write(tmp_path: Path) -> None:
+    """Cross-process flock blocks child write until parent finalizes run."""
+    run_dir = prepare_output_dir("exp_xproc", tmp_path)
+    save_params({"p": 1}, run_dir)
+    save_results({"m": 1}, run_dir)
+    child_code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from ai_research_template.run_integrity import (\n"
+        "    RunImmutabilityError,\n"
+        "    save_artifact,\n"
+        ")\n"
+        "d = Path(sys.argv[1])\n"
+        "try:\n"
+        "    save_artifact(d, 'child.txt', 'nope')\n"
+        "    sys.exit(99)\n"
+        "except RunImmutabilityError:\n"
+        "    sys.exit(0)\n"
+    )
+    with run_lock(run_dir):
+        child = subprocess.Popen(
+            [sys.executable, "-c", child_code, str(run_dir)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.15)
+        assert child.poll() is None, "Child must block while parent holds flock"
+        complete_run(run_dir, {"git_commit": "c" * 40})
+    stdout, stderr = child.communicate(timeout=10)
+    assert child.returncode == 0, f"stdout={stdout} stderr={stderr}"
+    assert not (run_dir / "artifacts" / "child.txt").exists()
+    assert verify_run(run_dir).ok
+
+
+def test_concurrent_fail_vs_complete_exactly_one_wins(tmp_path: Path) -> None:
+    """Concurrent fail_run vs complete_run leaves exactly one consistent state."""
+    race_dir = prepare_output_dir("exp_race", tmp_path)
+    save_params({"p": 1}, race_dir)
+    save_results({"m": 1}, race_dir)
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+    out_lock = threading.Lock()
+
+    def do_complete() -> None:
+        barrier.wait()
+        try:
+            complete_run(race_dir, {"git_commit": "d" * 40})
+            with out_lock:
+                outcomes.append("completed")
+        except (RunImmutabilityError, FileExistsError):
+            with out_lock:
+                outcomes.append("complete_rejected")
+
+    def do_fail() -> None:
+        barrier.wait()
+        try:
+            fail_run(race_dir, {"git_commit": "d" * 40}, "race abort")
+            with out_lock:
+                outcomes.append("failed")
+        except RunImmutabilityError:
+            with out_lock:
+                outcomes.append("fail_rejected")
+
+    t1 = threading.Thread(target=do_complete)
+    t2 = threading.Thread(target=do_fail)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert sorted(outcomes) in (
+        ["complete_rejected", "failed"],
+        ["completed", "fail_rejected"],
+    )
+    rep = verify_run(race_dir)
+    if "completed" in outcomes:
+        assert rep.ok and rep.run_state == "completed"
+    else:
+        assert not rep.ok and rep.run_state == "failed"
+        assert not (race_dir / MANIFEST_FILENAME).exists()

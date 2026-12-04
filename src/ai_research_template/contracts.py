@@ -21,7 +21,8 @@ from typing import Any
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 LOCAL_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,80}$")
 SELF_SHA_PATTERN = re.compile(
-    r"(?i)(self[_-]?sha|blob_sha256\s*[:=]\s*[\"']?[0-9a-f]{64})"
+    r"(?i)\b(self[_-]?sha|document[_-]?sha256|blob[_-]?sha256)"
+    r"\s*[:=]\s*[\"']?[0-9a-f]{40,64}\b"
 )
 
 RECOMMENDED_JP_SECTIONS = (
@@ -327,14 +328,19 @@ def validate_document_contract(
         blanket_enum = _check_enum(
             blanket, LegacyEvidence, "blanket_legacy_evidence", errors
         )
-        if blanket_enum == LegacyEvidence.EXACT and claim_evidences:
-            non_exact = [
-                ev.value
-                for ev in claim_evidences
-                if EVIDENCE_TO_LEGACY[ev] != LegacyEvidence.EXACT
-            ]
+        if isinstance(blanket_enum, LegacyEvidence) and claim_evidences:
+            min_strength = min(
+                _LEGACY_STRENGTH[EVIDENCE_TO_LEGACY[ev]] for ev in claim_evidences
+            )
             distinct_classes = {ev.value for ev in claim_evidences}
-            if non_exact or len(distinct_classes) > 1:
+            if _LEGACY_STRENGTH[blanket_enum] > min_strength:
+                errors.append(
+                    f"Document blanket_legacy_evidence ({blanket_enum.value!r}) "
+                    "cannot exceed the weakest claim evidence "
+                    "(mixed claims cannot inherit stronger blanket evidence); "
+                    f"found evidence classes: {sorted(distinct_classes)}"
+                )
+            elif blanket_enum == LegacyEvidence.EXACT and len(distinct_classes) > 1:
                 errors.append(
                     "Mixed claims cannot inherit blanket 'exact' evidence; "
                     f"found evidence classes: {sorted(distinct_classes)}"

@@ -299,12 +299,39 @@ class RunGuardedFileHandler(logging.FileHandler):
     def __init__(self, output_dir: Path, log_path: Path) -> None:
         self._run_dir = validate_run_dir(output_dir)
         self._sealed = False
-        super().__init__(log_path, encoding="utf-8")
-        _register_handler(self._run_dir, self)
+        with run_lock(self._run_dir) as canonical_dir:
+            _assert_mutable_unlocked(canonical_dir)
+            resolved_log = self._validate_log_path_unlocked(canonical_dir, log_path)
+            resolved_log.parent.mkdir(parents=True, exist_ok=True)
+            super().__init__(resolved_log, encoding="utf-8")
+            _register_handler(canonical_dir, self)
+
+    @staticmethod
+    def _validate_log_path_unlocked(canonical_dir: Path, log_path: Path) -> Path:
+        if log_path.is_symlink():
+            raise RunPathError(f"Log file must not be a symlink: {log_path}")
+        if log_path.is_absolute():
+            try:
+                rel = log_path.relative_to(canonical_dir)
+            except ValueError as exc:
+                raise RunPathError(
+                    f"Log path escapes run directory {canonical_dir}: {log_path}"
+                ) from exc
+            return resolve_confined_path(canonical_dir, rel)
+        return resolve_confined_path(canonical_dir, log_path)
 
     @property
     def is_sealed(self) -> bool:
         return self._sealed
+
+    def flush_unlocked(self) -> None:
+        """Flush buffered log output while run_lock is held, without sealing."""
+        self.acquire()
+        try:
+            if not self._sealed and self.stream is not None:
+                self.stream.flush()
+        finally:
+            self.release()
 
     def seal_unlocked(self) -> None:
         """Flush, close, and permanently seal this handler while run_lock is held."""
@@ -347,6 +374,17 @@ def _register_handler(canonical_dir: Path, handler: RunGuardedFileHandler) -> No
             bucket = weakref.WeakSet()
             _MANAGED_HANDLERS[canonical_dir] = bucket
         bucket.add(handler)
+
+
+def flush_run_handlers(canonical_dir: Path) -> int:
+    """Flush every active managed handler for ``canonical_dir`` without sealing."""
+    with _REGISTRY_GUARD:
+        handlers = list(_MANAGED_HANDLERS.get(canonical_dir, ()))
+    flushed_count = 0
+    for handler in handlers:
+        handler.flush_unlocked()
+        flushed_count += 1
+    return flushed_count
 
 
 def seal_run_handlers(canonical_dir: Path) -> int:
@@ -552,7 +590,7 @@ def initialize_run_state(
     experiment_name: str,
     parent_run_id: str | None = None,
 ) -> Path:
-    """Create initial ``state.json`` for a freshly prepared incomplete run."""
+    """Create initial ``state.json`` exclusively for a freshly prepared run."""
     canonical_dir = validate_run_dir(output_dir)
     canonical_root = validate_run_dir(output_root)
     if not _is_relative_to(canonical_dir, canonical_root):
@@ -570,7 +608,13 @@ def initialize_run_state(
         "updated_utc": datetime.now(UTC).isoformat(),
     }
     with run_lock(canonical_dir):
-        _atomic_write_json(canonical_dir / STATE_FILENAME, state_payload)
+        _assert_mutable_unlocked(canonical_dir)
+        state_path = canonical_dir / STATE_FILENAME
+        if state_path.exists() or state_path.is_symlink():
+            raise RunImmutabilityError(
+                f"Refusing to re-initialize existing run state: {state_path}"
+            )
+        _atomic_write_json(state_path, state_payload)
     return canonical_dir / STATE_FILENAME
 
 
@@ -719,8 +763,6 @@ def complete_run_guarded(
         if state is not None and state.get("run_state") == "failed":
             raise RunImmutabilityError(f"Cannot complete a failed run: {canonical_dir}")
 
-        seal_run_handlers(canonical_dir)
-
         for filename in ("params.json", "metrics.json"):
             path = canonical_dir / filename
             if path.is_symlink():
@@ -729,6 +771,9 @@ def complete_run_guarded(
                 if not isinstance(json.load(file), dict):
                     raise ValueError(f"Expected a JSON object in {path}")
 
+        # Flush managed logs before hashing without sealing so failed
+        # pre-publication checks leave an incomplete run's logger usable.
+        flush_run_handlers(canonical_dir)
         inventory = _collect_artifact_inventory(canonical_dir)
         finished_utc = datetime.now(UTC).isoformat()
 
@@ -752,9 +797,13 @@ def complete_run_guarded(
                 handle.write(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
+            # Single commit point: exclusive link publishes completion atomically.
             os.link(pending, manifest_path)
         finally:
             pending.unlink(missing_ok=True)
+
+        # Seal managed handlers only after the commit point succeeds.
+        seal_run_handlers(canonical_dir)
 
         updated_state = {
             **(state or {}),
@@ -841,6 +890,38 @@ def _verify_v1_manifest(
     return checked
 
 
+def _verify_v2_required_json_refs(
+    canonical_dir: Path,
+    manifest: dict[str, Any],
+    seen_paths: set[str],
+    errors: list[str],
+) -> None:
+    for required_key in ("params", "metrics"):
+        rel_val = manifest.get(required_key)
+        if not isinstance(rel_val, str) or not rel_val.strip():
+            continue
+        try:
+            target = resolve_confined_path(canonical_dir, rel_val)
+        except RunPathError as exc:
+            errors.append(f"Invalid v2 manifest {required_key} path: {exc}")
+            continue
+        if rel_val not in seen_paths:
+            errors.append(
+                f"Manifest {required_key} ({rel_val!r}) must be declared in artifacts"
+            )
+            continue
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"Manifest {required_key} unreadable ({rel_val}): {exc}")
+        else:
+            if not isinstance(loaded, dict):
+                errors.append(f"Expected JSON object in {rel_val}")
+    for required in ("params.json", "metrics.json"):
+        if required not in seen_paths:
+            errors.append(f"Required artifact missing from v2 manifest: {required}")
+
+
 def _verify_v2_manifest(
     canonical_dir: Path,
     manifest: dict[str, Any],
@@ -913,9 +994,7 @@ def _verify_v2_manifest(
                 f"expected {expected_sha}, got {actual_sha}"
             )
         checked += 1
-    for required in ("params.json", "metrics.json"):
-        if required not in seen_paths:
-            errors.append(f"Required artifact missing from v2 manifest: {required}")
+    _verify_v2_required_json_refs(canonical_dir, manifest, seen_paths, errors)
     return checked
 
 
@@ -950,10 +1029,17 @@ def _finalize_manifest_report(
         checked = 0
         effective_version = None
 
-    if state is not None and state.get("run_state") not in {None, "completed"}:
-        errors.append(
-            f"state.json ({state.get('run_state')}) disagrees with published manifest"
-        )
+    if state is not None:
+        st_val = state.get("run_state")
+        if st_val == "incomplete":
+            warnings.append(
+                "state.json is stale ('incomplete') after atomic manifest.json "
+                "publication; manifest.json is the authoritative commit point."
+            )
+        elif st_val not in {None, "completed"}:
+            errors.append(
+                f"state.json ({st_val!r}) contradicts published manifest.json"
+            )
 
     if effective_version == 1:
         compat = "v1_readonly" if not errors else "v1_invalid"
@@ -1078,12 +1164,10 @@ def load_run(output_dir: Path) -> dict[str, Any]:
     manifest = json.loads(
         (canonical_dir / MANIFEST_FILENAME).read_text(encoding="utf-8")
     )
-    params = json.loads(
-        (canonical_dir / manifest["params"]).read_text(encoding="utf-8")
-    )
-    metrics = json.loads(
-        (canonical_dir / manifest["metrics"]).read_text(encoding="utf-8")
-    )
+    params_path = resolve_confined_path(canonical_dir, manifest["params"])
+    metrics_path = resolve_confined_path(canonical_dir, manifest["metrics"])
+    params = json.loads(params_path.read_text(encoding="utf-8"))
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
     return {
         "schema_version": report.schema_version,
         "compatibility_mode": report.compatibility_mode,

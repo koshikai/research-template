@@ -106,3 +106,12 @@
 3. **MathKB `proofGraph` span 実仕様の厳守**: `body.split(/\r?\n/)` による 1 始まり両端含む行番号 `start`..`end` に対し、`lines[start-1:end].join("\n")` が `quote` を含むこと、および `bodyHash == sha256(utf8(body))` を検証する。文字オフセット仕様は新設せず、CRLF・日本語フィクスチャで実仕様を検証する。
 4. **`layer` と `record_category` の分離**: 既存研究の探索/確認軸である `layer`（`exploration` / `confirmation`）と、コーパス収容区分である `record_category`（`research` / `template` / `operations` / `generated` / `raw` / `secret`）は独立した別軸として扱い、混在させない。
 5. **P0 最優先と未実装の明示**: P0（run 不変性・文書主張契約）を最優先で堅牢化し、未導入ツール依存の任意機能（`maturin` FFI ビルド、`lean`/`lake` 形式検証、本番 Hub UI、実 DB 接続）は未実装・`pending` と明示する。
+
+## 2026-12-04 独立コード監査反映追記
+
+別 Neon 読み取り専用コード監査（`@ab1ef6b`）および親の内容監査（`@d638c7d`）を受け、次を実装契約へ固定した。
+
+1. **単一コミット点と障害回復**: `manifest.json` の排他 `os.link` を完了の単一コミット点とする。公開直後の障害で `state.json` が `incomplete` のまま残った場合は stale 警告付きで読み取り復旧を許可し、`failed` との矛盾のみ拒否する。
+2. **公開成功後のハンドラ封印**: `complete_run` は事前検証と `flush_run_handlers` の後に `manifest.json` を排他公開し、公開成功後のみ管理ハンドラを封印する（事前検証失敗で未完了 run のログを永久停止させない）。
+3. **直接呼び出し・symlink 抜け道封鎖**: `initialize_run_state` の既存 state 上書き禁止、`RunGuardedFileHandler.__init__` でのロック・境界・状態検証、`setup_logger` の共通ガード統一。
+4. **v2 パス境界と文書契約**: `manifest.params` / `metrics` の境界検証・宣言必須化、`blanket_legacy_evidence` の全証拠レベル昇格禁止、`SELF_SHA_PATTERN` の説明文誤爆防止、Hub `research` / `fixture_demo` モード分離と研究モードからの `examples`/`templates`/`raw`/`logs`/`html` 排除。

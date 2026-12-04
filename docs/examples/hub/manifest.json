@@ -1,32 +1,32 @@
 {
   "schema_version": 1,
   "derived_html_policy": "derived_never_authoritative",
-  "entry": "docs/examples/contracts/sample_study.md",
+  "entry": "docs/studies/finite_map.md",
   "recent_changes": [
     {
       "date": "2026-12-04",
-      "summary": "vNext 縦断 MVP の run 不変性・文書契約・オフライン連携フィクスチャを追加"
+      "summary": "仮想研究リポジトリの正本と選定済み集計表を参照する Hub マニフェスト例"
     }
   ],
   "sources": [
     {
-      "repo": "research-template",
-      "path": "docs/examples/contracts/sample_study.md",
+      "repo": "sample-research-repo",
+      "path": "docs/studies/finite_map.md",
       "source_sha": "1e59eed68ff4932ad03b12ef6230a36837c94bef",
       "blob_sha256": "0000000000000000000000000000000000000000000000000000000000000001"
     },
     {
-      "repo": "research-template",
-      "path": "docs/examples/hub/selected_summary.csv",
+      "repo": "sample-research-repo",
+      "path": "results/selected_summary.csv",
       "source_sha": "1e59eed68ff4932ad03b12ef6230a36837c94bef",
       "blob_sha256": "0000000000000000000000000000000000000000000000000000000000000002"
     }
   ],
   "selected_aggregates": [
     {
-      "path": "docs/examples/hub/selected_summary.csv",
+      "path": "results/selected_summary.csv",
       "kind": "table",
-      "note": "選定済み小規模集計表のみ（生ログや HTML は含めない）"
+      "note": "選定済み小規模集計表のみ（template/example/raw/log/HTML は含めない）"
     }
   ]
 }

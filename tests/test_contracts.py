@@ -81,7 +81,7 @@ def test_rejects_mixed_claims_with_blanket_exact() -> None:
     )
     res = validate_document_contract(contract)
     assert not res.ok
-    assert any("Mixed claims cannot inherit blanket 'exact'" in e for e in res.errors)
+    assert any("blanket_legacy_evidence ('exact')" in e for e in res.errors)
 
 
 def test_forbids_evidence_promotion_and_allows_conservative_downgrade() -> None:
@@ -118,6 +118,36 @@ def test_rejects_unverified_lean_checked_and_self_sha_embedding() -> None:
     res_body = validate_document_contract(_base_contract(), body_with_self_sha)
     assert not res_body.ok
     assert any("self-SHA" in e for e in res_body.errors)
+
+    # Audit #5: prose mentioning 'self-SHA' or citing another source SHA is valid
+    prose_mention = (
+        _sample_markdown()
+        + f"\n注意: 本文に self-SHA を埋め込まない。参照 source_sha: {SHA_B}\n"
+    )
+    res_prose = validate_document_contract(_base_contract(), prose_mention)
+    assert res_prose.ok, res_prose.errors
+
+
+def test_blanket_legacy_evidence_rejects_promotion_at_all_levels() -> None:
+    """Audit #5: hypothesis-only claims cannot claim document blanket 'empirical'."""
+    hyp_contract = _base_contract()
+    hyp_contract["blanket_legacy_evidence"] = "empirical"
+    hyp_contract["claims"] = [
+        {
+            "local_id": "hyp_only",
+            "statement": "探索的仮説のみ。",
+            "evidence_class": "hypothesis",
+            "legacy_evidence": "exploratory",
+            "sources": [{"ref": "docs/notes.md"}],
+        }
+    ]
+    res = validate_document_contract(hyp_contract)
+    assert not res.ok
+    assert any("cannot exceed the weakest claim evidence" in e for e in res.errors)
+
+    # Conservative blanket 'exploratory' over hypothesis-only is allowed
+    hyp_contract["blanket_legacy_evidence"] = "exploratory"
+    assert validate_document_contract(hyp_contract).ok
 
 
 def test_separates_layer_and_record_category_and_maps_evidence() -> None:

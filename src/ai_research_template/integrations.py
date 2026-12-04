@@ -57,6 +57,7 @@ SECRET_PATTERNS = (
 
 AUTHORITATIVE_HUB_EXTENSIONS = frozenset({".md", ".csv", ".json", ".tex", ".lean"})
 DERIVED_HUB_EXTENSIONS = frozenset({".html", ".htm"})
+ALLOWED_HUB_MODES = frozenset({"research", "fixture_demo"})
 
 
 class IntegrationContractError(ValueError):
@@ -466,9 +467,35 @@ class HubManifestReport:
     errors: list[str]
 
 
-def validate_hub_manifest(manifest: dict[str, Any]) -> HubManifestReport:
+def _validate_hub_path(path: str, *, mode: str, role: str, errors: list[str]) -> None:
+    normalized = path.lstrip("./")
+    if not normalized or ".." in Path(normalized).parts or normalized.startswith("/"):
+        errors.append(f"Unsafe {role} path: {path!r}")
+        return
+    if mode == "research":
+        for prefix in FORBIDDEN_PATH_PREFIXES:
+            if normalized.startswith(prefix) or f"/{prefix}" in normalized:
+                errors.append(
+                    f"Non-research path rejected in research Hub {role}: {path}"
+                )
+                return
+        if Path(normalized).name.startswith(".env"):
+            errors.append(f"Secret-like path rejected in Hub {role}: {path}")
+
+
+def validate_hub_manifest(
+    manifest: dict[str, Any], *, mode: str = "research"
+) -> HubManifestReport:
     """Validate Research Hub source/figure manifest (authoritative vs derived HTML)."""
     errors: list[str] = []
+    if mode not in ALLOWED_HUB_MODES:
+        return HubManifestReport(
+            ok=False,
+            errors=[
+                f"Unknown Hub validation mode: {mode!r} "
+                f"(allowed: {sorted(ALLOWED_HUB_MODES)})"
+            ],
+        )
     if manifest.get("schema_version") != 1:
         errors.append("Hub manifest requires schema_version == 1")
     if manifest.get("derived_html_policy") != "derived_never_authoritative":
@@ -480,6 +507,7 @@ def validate_hub_manifest(manifest: dict[str, Any]) -> HubManifestReport:
     else:
         for item in sources:
             path = str(item.get("path", ""))
+            _validate_hub_path(path, mode=mode, role="source", errors=errors)
             ext = Path(path).suffix.lower()
             if ext in DERIVED_HUB_EXTENSIONS:
                 errors.append(f"HTML cannot be an authoritative source: {path}")
@@ -498,10 +526,9 @@ def validate_hub_manifest(manifest: dict[str, Any]) -> HubManifestReport:
     else:
         for agg in aggregates:
             path = str(agg.get("path", ""))
-            if any(path.startswith(p) for p in ("raw/", "outputs/", "logs/")):
-                errors.append(
-                    f"Raw/output logs forbidden in selected_aggregates: {path}"
-                )
+            _validate_hub_path(
+                path, mode=mode, role="selected_aggregate", errors=errors
+            )
             ext = Path(path).suffix.lower()
             if ext not in {".csv", ".json"}:
                 errors.append(f"Selected aggregate must be CSV or JSON: {path}")
@@ -515,9 +542,10 @@ def build_researcher_hub_view(
     proof_states: list[dict[str, Any]],
     experiments: list[dict[str, Any]],
     filter_layer: str | None = None,
+    mode: str = "research",
 ) -> dict[str, Any]:
     """Build offline data contract demo for researcher entry/changes/proofs/filters."""
-    validation = validate_hub_manifest(manifest)
+    validation = validate_hub_manifest(manifest, mode=mode)
     if not validation.ok:
         raise IntegrationContractError(
             f"Invalid Hub manifest: {'; '.join(validation.errors)}"

@@ -6,7 +6,6 @@ immutability, path confinement, and v2 manifest integrity via ``run_integrity``.
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +20,7 @@ from ai_research_template.run_integrity import (
     RunPathError,
     RunVerificationError,
     RunVerificationReport,
+    _assert_mutable_unlocked,
     build_provenance,
     complete_run_guarded,
     fail_run,
@@ -129,23 +129,7 @@ def setup_logger(output_dir: Path, name: str = "experiment") -> logging.Logger:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     with run_lock(output_dir) as canonical_dir:
-        manifest_path = canonical_dir / "manifest.json"
-        if manifest_path.is_symlink():
-            raise RunPathError(f"Manifest path must not be a symlink: {manifest_path}")
-        if manifest_path.exists():
-            raise RunImmutabilityError(
-                f"Cannot attach logger to completed run: {canonical_dir}"
-            )
-        state_path = canonical_dir / "state.json"
-        if state_path.exists() and not state_path.is_symlink():
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-            if isinstance(state, dict) and state.get("run_state") in {
-                "completed",
-                "failed",
-            }:
-                raise RunImmutabilityError(
-                    f"Cannot attach logger to finalized run ({state.get('run_state')})"
-                )
+        _assert_mutable_unlocked(canonical_dir)
 
         log_dir = canonical_dir / "logs"
         if log_dir.is_symlink():
