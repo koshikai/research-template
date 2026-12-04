@@ -8,8 +8,9 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -468,18 +469,260 @@ fn main() {
     }
 
 
-def _emit_python_rust_ffi_notice(stage: Path, toolchains: dict[str, Any]) -> None:
+def detect_offline_maturin_runner(
+    toolchains: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Detect maturin on PATH or via offline uv cache without downloading."""
+    tools = toolchains if toolchains is not None else detect_local_toolchains()
+    maturin_info = tools.get("maturin", {})
+    if maturin_info.get("available") and maturin_info.get("path"):
+        return {
+            "available": True,
+            "source": "path",
+            "command": [str(maturin_info["path"])],
+            "version": maturin_info.get("version"),
+        }
+
+    uv_info = tools.get("uv", {})
+    uv_bin = uv_info.get("path") if uv_info.get("available") else None
+    if uv_bin:
+        cmd = [
+            str(uv_bin),
+            "run",
+            "--offline",
+            "--no-project",
+            "--with",
+            "maturin",
+            "maturin",
+        ]
+        proc = subprocess.run(
+            [*cmd, "--version"],
+            env=_clean_uv_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return {
+                "available": True,
+                "source": "uv_offline_cache",
+                "command": cmd,
+                "version": proc.stdout.strip().splitlines()[0],
+            }
+
+    return {
+        "available": False,
+        "source": None,
+        "command": None,
+        "version": None,
+    }
+
+
+def _reference_boolean_cycle_summary(n_nodes: int = 3) -> dict[str, Any]:
+    if n_nodes < 1 or n_nodes > 12:
+        raise ValueError("n_nodes must be between 1 and 12")
+    total_states = 1 << n_nodes
+    fixed_points = 0
+    hamming_sum = 0
+    transitions: list[tuple[int, int, int]] = []
+    for state in range(total_states):
+        msb = (state >> (n_nodes - 1)) & 1
+        next_state = ((state << 1) & (total_states - 1)) | (1 - msb)
+        diff = (state ^ next_state).bit_count()
+        hamming_sum += diff
+        if next_state == state:
+            fixed_points += 1
+        transitions.append((state, next_state, diff))
+    return {
+        "n_nodes": n_nodes,
+        "total_states": total_states,
+        "fixed_points": fixed_points,
+        "hamming_sum": hamming_sum,
+        "transitions": transitions,
+    }
+
+
+def _emit_python_rust_ffi_notice(
+    stage: Path, pkg: str, toolchains: dict[str, Any]
+) -> dict[str, Any]:
     maturin_avail = bool(toolchains["maturin"]["available"])
-    status = {
+    maturin_runner = detect_offline_maturin_runner(toolchains)
+    ffi_module = f"{pkg}_ffi"
+    ffi_kebab = ffi_module.replace("_", "-")
+    pyo3_root = stage / "ffi" / "pyo3"
+
+    _write_text(
+        pyo3_root,
+        "pyproject.toml",
+        f"""[build-system]
+requires = ["maturin>=1.16,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "{ffi_kebab}"
+version = "0.1.0"
+description = "Optional PyO3 + maturin FFI extension for {pkg}"
+requires-python = ">=3.13,<3.14"
+dependencies = []
+
+[tool.maturin]
+module-name = "{ffi_module}"
+features = ["pyo3/extension-module"]
+locked = true
+""",
+    )
+    _write_text(
+        pyo3_root,
+        "Cargo.toml",
+        f"""[package]
+name = "{ffi_module}"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "{ffi_module}"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = {{ version = "=0.24.2", features = ["extension-module"] }}
+""",
+    )
+    _write_text(
+        pyo3_root,
+        "build.rs",
+        """use std::process::Command;
+
+fn main() {
+    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "unknown".to_string());
+    let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
+    let rustc = Command::new(
+        std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string())
+    )
+    .arg("--version")
+    .output()
+    .ok()
+    .and_then(|o| String::from_utf8(o.stdout).ok())
+    .map(|s| s.trim().to_string())
+    .unwrap_or_else(|| "unknown".to_string());
+
+    println!("cargo:rustc-env=BUILD_PROFILE={profile}");
+    println!("cargo:rustc-env=BUILD_TARGET={target}");
+    println!("cargo:rustc-env=BUILD_RUSTC_VERSION={rustc}");
+    println!("cargo:rustc-env=BUILD_PYO3_VERSION=0.24.2");
+    println!("cargo:rerun-if-changed=build.rs");
+}
+""",
+    )
+    pyo3_lib_rs = """use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList, PyTuple};
+
+#[pyfunction]
+fn compute_boolean_cycle_summary(py: Python<'_>, n_nodes: i64) -> PyResult<Py<PyDict>> {
+    if !(1..=12).contains(&n_nodes) {
+        return Err(PyValueError::new_err("n_nodes must be between 1 and 12"));
+    }
+    let n = n_nodes as u32;
+    let total_states: u32 = 1u32 << n;
+    let mask: u32 = total_states - 1;
+    let mut fixed_points: u32 = 0;
+    let mut hamming_sum: u32 = 0;
+    let transitions_list = PyList::empty(py);
+
+    for state in 0..total_states {
+        let msb = (state >> (n - 1)) & 1;
+        let next_state = ((state << 1) & mask) | (1 - msb);
+        let diff = (state ^ next_state).count_ones();
+        hamming_sum += diff;
+        if next_state == state {
+            fixed_points += 1;
+        }
+        let row = PyTuple::new(py, [state, next_state, diff])?;
+        transitions_list.append(row)?;
+    }
+
+    let out = PyDict::new(py);
+    out.set_item("n_nodes", n)?;
+    out.set_item("total_states", total_states)?;
+    out.set_item("fixed_points", fixed_points)?;
+    out.set_item("hamming_sum", hamming_sum)?;
+    out.set_item("transitions", transitions_list)?;
+    Ok(out.unbind())
+}
+
+#[pyfunction]
+fn build_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
+    let info = PyDict::new(py);
+    info.set_item("crate", env!("CARGO_PKG_NAME"))?;
+    info.set_item("version", env!("CARGO_PKG_VERSION"))?;
+    info.set_item("pyo3_version", env!("BUILD_PYO3_VERSION"))?;
+    info.set_item("profile", env!("BUILD_PROFILE"))?;
+    info.set_item("target", env!("BUILD_TARGET"))?;
+    info.set_item("rustc", env!("BUILD_RUSTC_VERSION"))?;
+    Ok(info.unbind())
+}
+
+#[pymodule]
+fn __FFI_MODULE__(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(compute_boolean_cycle_summary, m)?)?;
+    m.add_function(wrap_pyfunction!(build_info, m)?)?;
+    Ok(())
+}
+""".replace("__FFI_MODULE__", ffi_module)
+    _write_text(pyo3_root, "src/lib.rs", pyo3_lib_rs)
+
+    pyo3_lock_status = "pending"
+    pyo3_lock_sha256: str | None = None
+    pyo3_lock_reason: str | None = None
+    cargo_bin = toolchains["cargo"]["path"]
+    if cargo_bin is not None:
+        proc = subprocess.run(
+            [cargo_bin, "generate-lockfile", "--offline"],
+            cwd=pyo3_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        lock_file = pyo3_root / "Cargo.lock"
+        if proc.returncode == 0 and lock_file.is_file():
+            pyo3_lock_status = "generated_real_lock"
+            pyo3_lock_sha256 = sha256(lock_file.read_bytes()).hexdigest()
+        else:
+            lock_file.unlink(missing_ok=True)
+            pyo3_lock_reason = (
+                proc.stderr.strip() or "cargo generate-lockfile --offline failed"
+            )
+    else:
+        pyo3_lock_reason = "cargo unavailable; no fake Cargo.lock emitted"
+
+    status: dict[str, Any] = {
         "profile": "python-rust-ffi",
         "ffi_smoke_status": "available_unrun" if maturin_avail else "pending",
         "maturin_available": maturin_avail,
         "maturin_version": toolchains["maturin"]["version"],
+        "maturin_uv_cache_available": bool(
+            maturin_runner["available"]
+            and maturin_runner["source"] == "uv_offline_cache"
+        ),
+        "maturin_uv_cache_version": (
+            maturin_runner["version"]
+            if maturin_runner["source"] == "uv_offline_cache"
+            else None
+        ),
+        "pyo3_crate_dir": "ffi/pyo3",
+        "pyo3_module_name": ffi_module,
+        "pyo3_lock_status": pyo3_lock_status,
+        "pyo3_lock_sha256": pyo3_lock_sha256,
+        "pyo3_lock_reason": pyo3_lock_reason,
+        "build_jobs_limit": 2,
+        "reproducible_bit_for_bit_claimed": False,
         "note": (
             "maturin is not installed on PATH; Rust pure crate and Python reference "
-            "can still be tested independently, while PyO3 wheel smoke remains pending."
+            "can still be tested independently, while PyO3 wheel smoke remains pending "
+            "until explicitly built (offline uv cache maturin can be used if present)."
             if not maturin_avail
-            else "Run maturin develop / build explicitly when testing PyO3 FFI."
+            else "Run maturin build --offline --locked when testing PyO3 FFI."
         ),
     }
     _write_text(
@@ -490,18 +733,306 @@ def _emit_python_rust_ffi_notice(stage: Path, toolchains: dict[str, Any]) -> Non
     _write_text(
         stage,
         "ffi/README.md",
-        """# 任意 FFI プロファイル（Python + Rust）
+        """# 任意 FFI プロファイル（Python + Rust / PyO3）
 
-本プロファイルは `python-uv` と `rust-cargo` を組み合わせ、
-将来の PyO3 / `maturin` 接続口を分離する。
+本プロファイルは `python-uv` と `rust-cargo` に加え、ビルド専用依存として分離した
+PyO3 + `maturin` 拡張クレート（`ffi/pyo3/`）を提供する。
 
-- テンプレート本体に `maturin` を必須依存として含めない。
-- `maturin` 未導入環境では FFI スモークを `pending` として記録し、
-  偽の wheel や偽のビルド済み記録を作成しない。
+- テンプレート本体（ルート `pyproject.toml` / `uv.lock`）に
+  `maturin` を必須依存として含めない。
+- `Cargo.lock` はオフラインキャッシュで実生成できた場合のみ出力し、
+  偽のロックを作成しない。
+- ビルド並列数は最大 2（`CARGO_BUILD_JOBS=2`）とし、
+  ビット単位再現性は独立検証なしに主張しない。
 - 純 Rust クレート（`rust/`）と Python 参照実装の数値一致は
   `cargo test --locked` と参照比較テストで独立検証できる。
 """,
     )
+    return status
+
+
+def _compute_ffi_source_tree_sha256(ffi_dir: Path) -> str:
+    hasher = sha256()
+    for rel in ("Cargo.toml", "pyproject.toml", "build.rs", "src/lib.rs"):
+        path = ffi_dir / rel
+        if path.is_file():
+            hasher.update(rel.encode("utf-8"))
+            hasher.update(b"\x00")
+            hasher.update(path.read_bytes())
+            hasher.update(b"\x00")
+    return hasher.hexdigest()
+
+
+def _detect_git_head_sha(cwd: Path) -> str | None:
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        sha = proc.stdout.strip()
+        if len(sha) == 40:
+            return sha
+    return None
+
+
+def _parse_maturin_module_name(pyproject_path: Path) -> str | None:
+    if not pyproject_path.is_file():
+        return None
+    match = re.search(
+        r'^\s*module-name\s*=\s*"([^"]+)"',
+        pyproject_path.read_text(encoding="utf-8"),
+        flags=re.MULTILINE,
+    )
+    return match.group(1) if match else None
+
+
+def _check_ffi_prerequisites(
+    ffi_dir: Path,
+    toolchains: dict[str, Any],
+    maturin_runner: dict[str, Any],
+) -> tuple[list[str], str | None]:
+    cargo_toml = ffi_dir / "Cargo.toml"
+    pyproject_toml = ffi_dir / "pyproject.toml"
+    cargo_lock = ffi_dir / "Cargo.lock"
+    missing: list[str] = []
+    for tool in ("uv", "rustc", "cargo"):
+        if not toolchains[tool]["available"]:
+            missing.append(tool)
+    if not maturin_runner["available"]:
+        missing.append("maturin (PATH or offline uv cache)")
+    for label, path in (
+        ("Cargo.toml", cargo_toml),
+        ("pyproject.toml", pyproject_toml),
+        ("Cargo.lock", cargo_lock),
+    ):
+        if not path.is_file():
+            missing.append(f"{label} ({path})")
+    resolved_module = _parse_maturin_module_name(pyproject_toml)
+    if not resolved_module:
+        missing.append("module-name in pyproject.toml")
+    return missing, resolved_module
+
+
+def _probe_ffi_wheel_in_venv(
+    *,
+    uv_bin: str,
+    venv_dir: Path,
+    wheel_path: Path,
+    module_name: str,
+    test_n_values: tuple[int, ...],
+) -> tuple[str | None, dict[str, Any]]:
+    venv_proc = subprocess.run(
+        [uv_bin, "venv", "--offline", "--python", sys.executable, str(venv_dir)],
+        env=_clean_uv_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if venv_proc.returncode != 0:
+        return "venv_failed", {
+            "stderr_tail": venv_proc.stderr.strip().splitlines()[-10:]
+        }
+
+    venv_python = (
+        venv_dir / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else venv_dir / "bin" / "python"
+    )
+    install_proc = subprocess.run(
+        [
+            uv_bin,
+            "pip",
+            "install",
+            "--offline",
+            "--no-deps",
+            "--python",
+            str(venv_python),
+            str(wheel_path),
+        ],
+        env=_clean_uv_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if install_proc.returncode != 0:
+        return "install_failed", {
+            "stderr_tail": install_proc.stderr.strip().splitlines()[-10:]
+        }
+
+    probe_code = (
+        "import importlib, json, sys; "
+        "mod = importlib.import_module(sys.argv[1]); "
+        "ns = [int(x) for x in sys.argv[2].split(',')]; "
+        "results = {str(n): mod.compute_boolean_cycle_summary(n) for n in ns}; "
+        "bounds_ok = True\n"
+        "for bad in (0, 13):\n"
+        "    try:\n"
+        "        mod.compute_boolean_cycle_summary(bad)\n"
+        "        bounds_ok = False\n"
+        "    except ValueError:\n"
+        "        pass\n"
+        "print(json.dumps({'build_info': mod.build_info(), "
+        "'results': results, 'bounds_ok': bounds_ok}))"
+    )
+    probe_proc = subprocess.run(
+        [
+            str(venv_python),
+            "-c",
+            probe_code,
+            module_name,
+            ",".join(str(n) for n in test_n_values),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe_proc.returncode != 0:
+        return "import_failed", {
+            "stderr_tail": probe_proc.stderr.strip().splitlines()[-10:]
+        }
+    return None, json.loads(probe_proc.stdout)
+
+
+def build_and_verify_optional_ffi(
+    ffi_dir: Path,
+    *,
+    work_dir: Path,
+    reference_fn: Callable[[int], dict[str, Any]] | None = None,
+    test_n_values: tuple[int, ...] = (1, 2, 3, 4),
+    max_jobs: int = 2,
+) -> dict[str, Any]:
+    """Build an optional PyO3 wheel offline and verify equivalence in a fresh venv.
+
+    Never downloads from the network; returns status='pending' with
+    missing_prerequisites when any required local tool, cache, or lockfile is absent.
+    """
+    ffi_dir = ffi_dir.resolve()
+    work_dir = work_dir.resolve()
+    build_jobs = max(1, min(int(max_jobs), 2))
+    toolchains = detect_local_toolchains()
+    maturin_runner = detect_offline_maturin_runner(toolchains)
+    toolchain_versions = {
+        "python": platform.python_version(),
+        "uv": toolchains["uv"]["version"],
+        "rustc": toolchains["rustc"]["version"],
+        "cargo": toolchains["cargo"]["version"],
+        "maturin": maturin_runner["version"],
+        "maturin_source": maturin_runner["source"],
+    }
+
+    missing, resolved_module = _check_ffi_prerequisites(
+        ffi_dir, toolchains, maturin_runner
+    )
+    if missing or resolved_module is None:
+        return {
+            "status": "pending",
+            "missing_prerequisites": missing,
+            "toolchain_versions": toolchain_versions,
+            "build_jobs": build_jobs,
+            "reproducible_bit_for_bit_claimed": False,
+        }
+
+    wheel_dir = work_dir / "wheels"
+    target_dir = work_dir / "target"
+    wheel_dir.mkdir(parents=True, exist_ok=True)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    build_env = _clean_uv_env()
+    build_env["CARGO_BUILD_JOBS"] = str(build_jobs)
+    build_env["CARGO_TARGET_DIR"] = str(target_dir)
+    build_cmd = [
+        *maturin_runner["command"],
+        "build",
+        "--release",
+        "--offline",
+        "--locked",
+        "--manifest-path",
+        str(ffi_dir / "Cargo.toml"),
+        "--out",
+        str(wheel_dir),
+        "--interpreter",
+        sys.executable,
+    ]
+    build_proc = subprocess.run(
+        build_cmd,
+        cwd=ffi_dir,
+        env=build_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    wheels = sorted(wheel_dir.glob("*.whl"))
+    if build_proc.returncode != 0 or len(wheels) != 1:
+        return {
+            "status": "build_failed",
+            "returncode": build_proc.returncode,
+            "stderr_tail": build_proc.stderr.strip().splitlines()[-10:],
+            "toolchain_versions": toolchain_versions,
+            "build_jobs": build_jobs,
+            "reproducible_bit_for_bit_claimed": False,
+        }
+
+    wheel_path = wheels[0]
+    wheel_bytes = wheel_path.read_bytes()
+    wheel_sha256 = sha256(wheel_bytes).hexdigest()
+    err_status, probe_payload = _probe_ffi_wheel_in_venv(
+        uv_bin=str(toolchains["uv"]["path"]),
+        venv_dir=work_dir / "venv",
+        wheel_path=wheel_path,
+        module_name=resolved_module,
+        test_n_values=test_n_values,
+    )
+    if err_status is not None:
+        return {
+            "status": err_status,
+            **probe_payload,
+            "wheel_filename": wheel_path.name,
+            "wheel_sha256": wheel_sha256,
+            "reproducible_bit_for_bit_claimed": False,
+        }
+
+    ref_fn = (
+        reference_fn if reference_fn is not None else _reference_boolean_cycle_summary
+    )
+    mismatches: list[int] = []
+    checked_states_total = 0
+    for n in test_n_values:
+        ref = ref_fn(n)
+        ffi_raw = probe_payload["results"][str(n)]
+        ffi_normalized = {
+            **ffi_raw,
+            "transitions": [tuple(row) for row in ffi_raw["transitions"]],
+        }
+        checked_states_total += 1 << n
+        if ffi_normalized != ref:
+            mismatches.append(n)
+
+    all_exact = not mismatches and bool(probe_payload["bounds_ok"])
+    return {
+        "status": "verified" if all_exact else "equivalence_mismatch",
+        "module_name": resolved_module,
+        "toolchain_versions": toolchain_versions,
+        "source_tree_sha256": _compute_ffi_source_tree_sha256(ffi_dir),
+        "git_source_sha": _detect_git_head_sha(ffi_dir),
+        "cargo_lock_sha256": sha256((ffi_dir / "Cargo.lock").read_bytes()).hexdigest(),
+        "wheel_filename": wheel_path.name,
+        "wheel_sha256": wheel_sha256,
+        "wheel_size_bytes": len(wheel_bytes),
+        "build_jobs": build_jobs,
+        "build_info": probe_payload["build_info"],
+        "equivalence": {
+            "fixture_n_values": list(test_n_values),
+            "checked_states_total": checked_states_total,
+            "all_exact_match": all_exact,
+            "bounds_checked": bool(probe_payload["bounds_ok"]),
+            "mismatched_n_values": mismatches,
+            "evidence_class": "finite_exhaustive",
+        },
+        "reproducible_bit_for_bit_claimed": False,
+    }
 
 
 def _emit_lean4_template(stage: Path, toolchains: dict[str, Any]) -> None:
@@ -663,6 +1194,7 @@ def generate_project(
     )
     python_report: dict[str, Any] | None = None
     rust_report: dict[str, Any] | None = None
+    ffi_report: dict[str, Any] | None = None
     try:
         _emit_docs_core(stage_dir, project_name, normalized, rules_ref)
         if "python-uv" in normalized:
@@ -675,7 +1207,9 @@ def generate_project(
                 stage_dir, project_name, subdir=rust_subdir, toolchains=toolchains
             )
         if "python-rust-ffi" in normalized:
-            _emit_python_rust_ffi_notice(stage_dir, toolchains)
+            ffi_report = _emit_python_rust_ffi_notice(
+                stage_dir, project_name, toolchains
+            )
         if "lean4-lake" in normalized:
             _emit_lean4_template(stage_dir, toolchains)
 
@@ -707,5 +1241,6 @@ def generate_project(
             "detected": toolchains,
             "python_lock": python_report,
             "rust_lock": rust_report,
+            "ffi": ffi_report,
         },
     )
