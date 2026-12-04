@@ -10,3 +10,8 @@ dist/
 outputs/
 data/raw/
 data/interim/
+
+# Rust build output and local environment files
+target/
+.env
+.env.*
