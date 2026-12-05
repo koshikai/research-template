@@ -10,7 +10,7 @@
 
 ## 背景と選択肢
 
-従来の `research-template`（v1）は最小の Python/uv 構造と `complete_run` による排他的な `manifest.json` 公開を提供しているが、実研究リポジトリ群（`bn_edge_removal`, `bn-transfer-edge-control`, `boolean-multi-agent-control`, `bn-core-rs`, `edge-removal-transfer-overview`, `mathkb`）の運用で顕在化した次の課題を十分に防げない。
+従来の `research-template`（v1）は最小の Python/uv 構造と `complete_run` による排他的な `manifest.json` 公開を提供しているが、非公開の実研究リポジトリ群（実験記録型・探索/確認分離型・図表検証型・計算基盤型・横断索引型）および外部の知識ベースの運用で顕在化した次の課題を十分に防げない。
 
 1. **完了後上書きの抜け道**: `complete_run` は `manifest.json` を排他作成するが、`save_params` / `save_results` / `setup_logger` は完了済みディレクトリへの書き込みを拒否しない。未完了・失敗状態の明示、成果物ハッシュ検証、並行書き込み調停、symlink・パス脱出拒否も未実装である。
 2. **文書・主張・証拠区分の混同**: 文書状態・ADR 判断・run 状態・証拠クラス・知識層の軸が分離されておらず、出典コミット SHA と実行コミット SHA の区別や、混合主張に対する一括 `exact` 付与の抑止が仕組み化されていない。
@@ -80,7 +80,7 @@
   - `templates/`, `examples/`, `outputs/`, `raw/`, `logs/`, 秘密情報パターン、生成物カテゴリを除外し、運用テンプレートカタログと研究コーパスを分離する。
   - 本アダプタはオフライン処理のみであり、本番 MathKB DB・インデックス・実 MCP への接続・書き込みを行わない。
 - **読み取り専用モック MCP 契約**:
-  - `mathkb/src/lib/proofGraph.ts` の形（`docKey`, `bodyHash`, `localId`, `evidence={start,end,quote}`, `statementId`, `proofDependency`）に整合する読み取り専用検索・取得・依存参照モックを提供し、`start`/`end` 行・文字範囲と `quote`、`bodyHash` の厳密一致を検証する（`evidence_class` を `proofGraph` に混入させない）。
+  - 外部の知識ベースの証明グラフ仕様（`docKey`, `bodyHash`, `localId`, `evidence={start,end,quote}`, `statementId`, `proofDependency`、1 始まり・両端を含む行範囲、`bodyHash = sha256(utf8(body))`）に整合する読み取り専用の検索・取得・依存参照モックを提供する。`start`/`end` 行範囲と `quote`、`bodyHash` の厳密一致を検証し、`evidence_class` を証明グラフ仕様に混入させない。
 - **Research Hub マニフェスト**:
   - Markdown / CSV / JSON / TeX / Lean を正本、HTML を派生成果物と位置づけ、選定済み集計表と図の来歴マニフェスト（`source`, `sha`, `blob_sha256`, `kind`）を扱う契約と小規模フィクスチャ・データデモを提供する（本番 UI・デプロイは対象外）。
 
@@ -99,7 +99,7 @@
 
 ## 2026-12-04 設計レビュー反映追記
 
-独立設計レビューおよび原文再確認（`mathkb/src/lib/proofGraph.ts:62-91@f99e59c0463aa82b916264b64851efb0e60bca98`, `bn-transfer-edge-control/docs/research_iteration_workflow.md:1-50@1f1a13ea742113d1063fb6963b13274d7d30d1c4`）を受け、次を明確化する。
+独立設計レビューおよび原文再確認（外部の知識ベースの証明グラフ仕様および非公開の探索/確認分離型リポジトリの運用文書。具体的な対応関係は非公開側に置く）を受け、次を明確化する。
 
 1. **同一 run ロック統一**: `save_params`, `save_results`, `save_artifact`, `setup_logger`, 保持済み `RunGuardedFileHandler.emit`, `complete_run`, `fail_run` の全書き込み・完了経路を同一 run ロック下で直列化する。
 2. **`latest` 更新境界の厳守**: `prepare_output_dir` が記録した `output_root`（または明示指定 `output_root`）の外側へ `latest` シンボリックリンクを作成・更新しない。
@@ -115,3 +115,7 @@
 2. **公開成功後のハンドラ封印**: `complete_run` は事前検証と `flush_run_handlers` の後に `manifest.json` を排他公開し、公開成功後のみ管理ハンドラを封印する（事前検証失敗で未完了 run のログを永久停止させない）。
 3. **直接呼び出し・symlink 抜け道封鎖**: `initialize_run_state` の既存 state 上書き禁止、`RunGuardedFileHandler.__init__` でのロック・境界・状態検証、`setup_logger` の共通ガード統一。
 4. **v2 パス境界と文書契約**: `manifest.params` / `metrics` の境界検証・宣言必須化、`blanket_legacy_evidence` の全証拠レベル昇格禁止、`SELF_SHA_PATTERN` の説明文誤爆防止、Hub `research` / `fixture_demo` モード分離と研究モードからの `examples`/`templates`/`raw`/`logs`/`html` 排除。
+
+## 訂正（2026-12-05）
+
+このリポジトリは公開（public）であるため、本文の 13 行・83 行・102 行にあった非公開リポジトリ名、40 桁コミット識別子（SHA）、内部パスを一般的な表現へ置き換えた。公開境界を守るための訂正であり、設計の判断自体は変えていない。具体的な対応関係は非公開側に置く。

@@ -14,11 +14,11 @@
 
 ## 未実装・`pending` 項目と MVP 外の範囲
 
-- **環境未導入により `pending` / 未検証のまま残した項目**:
-  - `maturin` / PyO3 wheel ビルドおよび FFI スモーク実行（`maturin` 未導入のため `ffi/profile-status.json` に `pending` を記録）
+- 環境未導入や未実施により `pending` / 未検証のまま残した項目:
+  - 外部関数連携（FFI）の残課題: テンプレート単体の合成データでの確認は済み（`docs/releases/v0.1.0.md:27,33`）。既存の研究リポジトリへの適用は未実施で、他のプラットフォームも未検証である。wheel のハッシュはビルドごとに変わり、ビット単位の再現性は主張しない（`maturin` 未導入環境では `ffi/profile-status.json` に `pending` を記録）。
   - Lean 4 / `lake` / `mathlib` の実型検査・証明検査（`lean`/`lake`/`elan` 未導入のため `lean/toolchain-status.json` に `unverified_template` を記録）
   - `textlint` による日本語校正（`textlint` 未導入のため `scripts/validate_docs.py --prose-dir` による簡易用語検査を実施し、`textlint` 不在を明示）
-  - GitHub Actions リモート CI の実走（`push` 禁止のためワークフロー定義のみ整備）
+  - 任意ワークフロー `Optional Profiles CI`（`.github/workflows/ci-optional-profiles.yml`）の実走（未実施）。なお既定ワークフロー `CI`（`.github/workflows/ci.yml`、Ruff・ty・pytest）はコミット `85457924` の push で成功を確認済み（2026-12-04T16:07Z、結果 `success`）。
 - **本 MVP の対象外**:
   - GitHub への `push`、`main` 統合、PR 作成、Git タグ作成
   - 本番デプロイ、MathKB 本番 DB・インデックス・認証への書き込み、Research Hub 本番 UI・HTML 公開

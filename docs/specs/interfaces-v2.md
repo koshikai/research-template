@@ -47,7 +47,7 @@ docs/
 ### 追加・強化契約
 
 - `RunImmutabilityError(PermissionError)` / `RunPathError(ValueError)` / `RunVerificationError(ValueError)`
-- 完了済み run への書き込み拒否対象: `save_params`, `save_results`, `save_artifact`, `setup_logger`, 保持済み `setup_logger` ハンドラの `emit()`, `complete_run`, `fail_run`, `mark_run_state`
+- 完了済み run への書き込み拒否対象: `save_params`, `save_results`, `save_artifact`, `setup_logger`, 保持済み `setup_logger` ハンドラの `emit()`, `complete_run`, `fail_run`（なお `mark_run_state` は未実装（仕様のみ）であり、`src/`・`scripts/`・`tests/` には存在しない）
 - `RunGuardedFileHandler`: `setup_logger` が接続する専用ハンドラ。各 `emit()` ごとに run ロックを取得して完了/失敗状態を再確認し、確定済みならファイルへ書かず `RunImmutabilityError` を送出する。`complete_run` / `fail_run` 時はロック下で対象 run の管理ハンドラを flush・close・封印する。
 - `save_artifact(output_dir: Path, relative_path: str | Path, data: bytes | str) -> Path`
   - `artifacts/` 配下へのアトミック書き込み。symlink・絶対パス・`..` 脱出を拒否。
@@ -111,14 +111,14 @@ docs/
 
 ## 5. P1: オフライン連携（`integrations.py`）
 
-- **MathKB 互換 JSONL 出力**:
-  - `export_mathkb_jsonl(allowlist, output_path, *, repo_roots)`
-  - 出力行フォーマット: `{"doc_key": "<repo>:<path>", "repo", "path", "commit_sha", "blob_sha256", "title", "kind", "body"}`
-  - `allowlist` は `repo`, `commit_sha`（40 桁 hex 必須）, `include`, `corpus_category`（`"research"` のみ許可。`"operations"` / `"template"` は別カタログへ分離）を明示。
-  - 禁止パス・パターン（`docs/templates/`, `docs/examples/`, `outputs/`, `raw/`, `logs/`, `.env`, `secret`, `token`, 生成 HTML）と `source_sha` / `blob_sha256` 不一致を拒否する。
-- **読み取り専用モック MCP**:
+- MathKB 互換 JSONL 出力:
+  - `export_mathkb_jsonl(allowlist, output_path, *, repo_roots)`（旧 `unknown` 互換の確認チャネル）、`export_confirmation_mathkb_jsonl(...)`（厳格な確認チャネル）、`export_exploration_mathkb_jsonl(...)`（独立した探索チャネル）
+  - 出力行の形式: `{"doc_key": "<repo>:<path>", "repo", "path", "commit_sha", "blob_sha256", "title", "kind", "run_mode", "corpus_tier", "body"}`（`src/ai_research_template/integrations.py:372-385`）。`run_mode` は `"confirmation"` / `"exploration"` / `"unknown"`（`"sandbox"` は除外）、`corpus_tier` は `"confirmation"` / `"exploration"` / `"legacy_compat"` を出力する。
+  - `allowlist` の各要素は `repo`, `commit_sha`（40 桁小文字 16 進必須）, `path`, `approved`（`true` 必須）, `record_category`（既定 `"research"`、`"research"` のみ許可。`"operations"` / `"template"` は `export_operations_catalog` へ分離）を指定する。必要に応じて `run_mode`、`expected_blob_sha256`（または `blob_sha256`）、厳格チャネル用の `verification_receipt` を指定する。
+  - 禁止パス・パターン（`docs/templates/`, `docs/examples/`, `outputs/`, `raw/`, `logs/`, `sandbox/`, `.venv/`, `dist/`, `build/`, `.env`, 秘密パターン, 生成 HTML）と `commit_sha` / `blob_sha256` 不一致を拒否する。
+- 読み取り専用モック MCP:
   - `OfflineMockMcp`: `search_documents(query, *, kind=None)`, `get_document(doc_key)`, `list_proof_statements(doc_key)`, `get_proof_dependencies(statement_id)`
-  - `validate_proof_review(review, document_body)` で `mathkb/src/lib/proofGraph.ts:62-91@f99e59c0463aa82b916264b64851efb0e60bca98` の実仕様どおり、`bodyHash == sha256(utf8(body))`、`re.split(r"\r?\n", body)` の 1 始まり両端含む行範囲 `start..end` に対する `quote in "\n".join(lines[start - 1 : end])`、重複 local ID 禁止、`proves` 参照実在、および `use.evidence` が所属 `proof.evidence` 行範囲内であることを検証する。
+  - `validate_proof_review(body, review)` で外部の知識ベースの証明グラフ仕様（1 始まり・両端を含む行範囲、`bodyHash = sha256(utf8(body))`）に従い、`re.split(r"\r?\n", body)` に対する `quote in "\n".join(lines[start - 1 : end])` を検証する。また重複する局所識別子（local ID）の禁止、`proves` 参照の実在、`use.evidence` が所属 `proof.evidence` 行範囲内であることを検証する。具体的な対応関係は非公開側に置く。
 - **Research Hub マニフェスト**:
   - `build_hub_manifest(...)` / `validate_hub_manifest(manifest)`
   - 正本（`md`, `csv`, `json`, `tex`, `lean`）と派生（`html`）を明示分離し、選定済み集計のみを受理する。

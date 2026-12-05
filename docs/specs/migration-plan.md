@@ -4,15 +4,15 @@
 
 ## 1. 読み取り専用ギャップ分析一覧
 
-| リポジトリ（参照固定 SHA） | 既存の強み | vNext との主なギャップ | 推奨対応（承認後） |
+| リポジトリ類型 | 既存の強み | vNext との主なギャップ | 推奨対応（承認後） |
 | --- | --- | --- | --- |
-| `bn_edge_removal` (`4107d62f0b719c348313c1f7c4719dd059478d85`) | 日本語 `docs/README.md`、問い/判定先行、追記訂正ルール、論文/run 対応表、`docs-check` | v2 run マニフェスト（全経路書き込み拒否・成果物 SHA-256）と 6 軸契約 JSON の自動検証が未統一 | 新規実験から v2 run API を採用。過去 `experiments/` は改変せず維持 |
-| `bn-transfer-edge-control` (`1f1a13ea742113d1063fb6963b13274d7d30d1c4`) | `exploration` / `confirmation` 層の明確な分離、承認と記録の分離、厳格な `result_schema.md` | 特化スキーマ自体は堅牢であり置換不要。共通契約メタデータ（`record_category`, `evidence_class`）の橋渡しのみ不足 | 特化スキーマはそのまま保持し、MathKB/Hub 出力用メタデータのみ外付けで連携 |
-| `boolean-multi-agent-control` (`32aecd8533a0b073b51b1bc4c6d9efff2f26dd90`) | `experiments/`・`results/`・`verification/`・`paper/` の分離、保存済み CSV/JSON からの作図 | `verification/` と `results/` の来歴 SHA・選定済み集計マニフェストがテンプレート標準と未統合 | 新規図表から Hub マニフェスト契約を適用。既存配置は移動しない |
-| `bn-core-rs` (`84c6ef08b5c0149381f5d0366ba99b551e13e95f`) | `cargo test --locked`、任意 PyO3/`maturin`、`build_info()` + wheel SHA 記録 | テンプレート本体側からの `python-rust-ffi` 合成手順・未導入時 `pending` 記録の標準化が未整備 | テンプレートの `rust-cargo` / `python-rust-ffi` プロファイル基準と整合維持 |
-| `edge-removal-transfer-overview` (`25e53bd1a11e20ca28af7fc982c08c2c58567dbf`, portal `9ad1e202408ade9b9dc9f71d74eec6a9e7863585`) | `doc_key=repo:path`、固定 40 桁 SHA の `sources.yaml`、`source_sha` と実行コミットの分離 | テンプレート・運用カタログと研究コーパスの自動分離、秘密情報/生ログ混入拒否の共通化が未整備 | オフライン出力アダプタの allowlist と `record_category` 分離を段階導入 |
+| 非公開の実験記録型リポジトリ | 日本語 `docs/README.md`、問い/判定先行、追記訂正ルール、論文/run 対応表、`docs-check` | v2 run マニフェスト（全経路書き込み拒否・成果物 SHA-256）と 6 軸契約 JSON の自動検証が未統一 | 新規実験から v2 run API を採用。過去 `experiments/` は改変せず維持 |
+| 非公開の探索/確認分離型リポジトリ | `exploration` / `confirmation` 層の明確な分離、承認と記録の分離、厳格な結果スキーマ | 特化スキーマ自体は堅牢であり置換不要。共通契約メタデータ（`record_category`, `evidence_class`）の橋渡しのみ不足 | 特化スキーマはそのまま保持し、MathKB/Hub 出力用メタデータのみ外付けで連携 |
+| 非公開の図表・検証分離型リポジトリ | `experiments/`・`results/`・`verification/`・`paper/` の分離、保存済み CSV/JSON からの作図 | `verification/` と `results/` の来歴 SHA・選定済み集計マニフェストがテンプレート標準と未統合 | 新規図表から Hub マニフェスト契約を適用。既存配置は移動しない |
+| 非公開の計算基盤型（Rust/FFI）リポジトリ | `cargo test --locked`、任意 PyO3/`maturin`、`build_info()` + wheel SHA 記録 | テンプレート本体側からの `python-rust-ffi` 合成手順・未導入時 `pending` 記録の標準化が未整備 | テンプレートの `rust-cargo` / `python-rust-ffi` プロファイル基準と整合維持 |
+| 非公開の横断索引型リポジトリ | `doc_key=repo:path`、固定 40 桁 SHA の索引定義、`source_sha` と実行コミットの分離 | テンプレート・運用カタログと研究コーパスの自動分離、秘密情報/生ログ混入拒否の共通化が未整備 | オフライン出力アダプタの allowlist と `record_category` 分離を段階導入 |
 
-補足接続先: `mathkb` (`f99e59c0463aa82b916264b64851efb0e60bca98`) の `ingest_research_kb.ts` と `src/lib/proofGraph.ts:62-91` とは、オフライン JSONL および 1 始まり行範囲 span 検証で互換性を維持する。
+補足接続先: 外部の知識ベースの取り込み仕様および証明グラフ仕様（1 始まり・両端を含む行範囲、`bodyHash = sha256(utf8(body))`）とは、オフライン JSONL および行範囲検証で互換性を維持する。具体的な対応関係は非公開側に置く。
 
 ## 2. 段階的採用手順（非破壊）
 
@@ -28,3 +28,15 @@
   - 1.0.0 は、実際の 1 研究ラインでの試験運用、`maturin` と Lean の実測環境での確認、本番 MathKB / Hub への接続の承認を経てから判断する。
 - **スキーマバージョンの独立管理**: `run_manifest` (`1` / `2`)、`document_contract` (`1`)、`hub_manifest` (`1`)、`common-rules` (`1.0.0`) はテンプレートのパッケージバージョンとは独立して版管理し、非互換変更時のみインクリメントする。
 - **タグと公開の扱い**: Git タグの作成、`push`、GitHub Release の作成は本人の承認後に行う。
+
+## 4. 旧 run との互換と新規 run の区分情報（提案）
+
+v0.1.0 の `verify_run` は `manifest.json` の有無で完了を判定する（`src/ai_research_template/run_integrity.py:1168,1175-1198`。書き込み拒否側の判定は同 `:278-285`）。`schema_version: 1`（または `schema_version` が無く `artifacts` も無い場合）を v1 として扱い、`params` と `metrics` の文字列欄を求める（同 `:888-921`, `:1085-1091`）。未知の版は拒否し（同 `:1095-1098`）、`COMPLETED` のような別形式の完了の印は見ない。
+
+したがって、別の契約で書かれた既存 run に `verify_run` をそのまま当てない。旧 run は読み取り専用の別の読み取り口で扱う（提案・未実装）。旧 run のディレクトリには何も足さない。
+
+新規 run に区分情報を置く方式として、次の 3 案を挙げる。いずれも提案（未実装・未承認）であり、推奨案は断定しない。
+
+- 案 B（提案・未実装・未承認）: 既存の書き出し処理が最後に書くマニフェスト（manifest）に名前空間ブロックを足す。
+- 案 C（提案・未実装・未承認）: 新しい実行器（runner）は v0.1.0 の応用プログラム接点（API）をそのまま使う。
+- 案 A（提案・未実装・未承認）: 横置きの別ファイルに置く（外部ツールの出力を包む場合に限る）。

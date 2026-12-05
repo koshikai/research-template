@@ -158,9 +158,9 @@ tests/                        # 既存 3 テスト + P0/P1 回帰・並行・参
 
 ## 拡張ポイント
 
-- **計算バックエンド追加**: テンプレート本体は `dependencies = []` を維持し、研究リポジトリ側で optional extra（例: `bn-core-rs`）を追加して `ProvenanceOptions(backend=..., external_dependencies=...)` に `build_info()` と wheel SHA を記録します。
+- 計算バックエンド追加: テンプレート本体は `dependencies = []` を維持し、研究リポジトリ側で任意依存（例: 独自の Rust 拡張パッケージ）を追加します。実行時は `ProvenanceOptions(backend=..., external_dependencies=...)` に `build_info()` と wheel ハッシュを記録します。
 - **新規プロファイル追加**: [profiles.py](src/ai_research_template/profiles.py) の `VALID_PROFILES` とステージング出力関数を追加し、空ディレクトリ禁止・原子的移動・実測 lock 原則に従います。
-- **未検証・`pending` 機能の有効化**: `maturin` を導入した環境での PyO3 wheel スモーク、`lean`/`lake`/`elan` を導入した環境での `lake build` 検証、および本番 MathKB / Hub への接続は別段の承認のもとで拡張します。
+- 未検証・`pending` 機能の扱い: 外部関数連携（FFI）は、テンプレート単体の合成データで確認済みです（`docs/releases/v0.1.0.md:27,33`）。既存の研究リポジトリへの適用は未実施で、他のプラットフォームも未検証です。wheel のハッシュはビルドごとに変わり、ビット単位の再現性は主張しません。`lean`/`lake`/`elan` による `lake build` 検証は `pending` のまま残します。本番 MathKB や Research Hub への接続は別段の承認のもとで拡張します。
 
 ## 設計文書・計画・チェックポイント
 
