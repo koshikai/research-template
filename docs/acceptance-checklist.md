@@ -31,7 +31,7 @@
 - [x] `python-uv`, `rust-cargo`, `docs-only`, `python-rust-ffi`, `lean4-lake` をサポートし、競合・既存先上書き・パス脱出・空ディレクトリ生成を拒否し、失敗時に既存ターゲットを汚さない。
 - [x] 生成した `python-uv` で実測 `.python-version`（`3.13.9`）と実 `uv lock --offline`（SHA-256 記録、偽ロックなし）を生成し、生成先の独立環境で `uv sync --locked --offline`・`ruff`・`ty`・`pytest` がすべて通り、`docs-only` で Python/Rust/Lean なしで検証が通る。
 - [x] 生成した `rust-cargo`（および `python-rust-ffi` の Rust 部分）で `rustc`/`cargo 1.100.0` による実 `Cargo.lock` 生成・`cargo test --locked`・ビルドメタデータ確認・Python 参照実装との結果同値テストが実際に通る。
-- [x] テンプレート単体の合成データでの外部関数連携（FFI）確認を完了した（`docs/releases/v0.1.0.md:27,33`）。wheel のハッシュはビルドごとに変わり、ビット単位の再現性は主張しない。
+- [x] テンプレート単体の合成した 1〜12 ノードの全 8,190 状態（8,190 / 8,190 状態）で外部関数連携（FFI）の確認を完了した（`docs/releases/v0.1.0.md:27,33`）。wheel のハッシュはビルドごとに変わり、ビット単位の再現性は主張しない。
 - [ ] `pending`: 既存の研究リポジトリへの FFI 適用と他のプラットフォームでの動作は未実施・未検証である（`maturin` 未導入環境では `ffi/profile-status.json` に `pending` を記録する）。
 - [ ] `pending`: Lean 4 / `lake` / `mathlib` による形式証明の実検証（ローカル環境に `lean`/`lake`/`elan` 未導入のため `lean/toolchain-status.json` に `unverified_template` を明示。偽のロック・検証済み表記なし）。
 
@@ -47,7 +47,7 @@
 - [x] T3 運用文書が観測済み機能のみを記し、テスト内でモデル API を一切呼ばない。
 - [x] 既存 5 研究リポジトリの読み取り専用ギャップ分析、段階移行計画、バージョン/タグ戦略案を文書化した（実リポジトリ変更・タグ作成なし）。
 - [x] `uv run --locked ruff format --check src scripts tests`、`uv run --locked ruff check src scripts tests`、`uv run --locked ty check`、`uv run --locked pytest` がすべて成功する。
-- [x] 最小の既定 CI（ワークフロー `CI`、`.github/workflows/ci.yml`）と任意プロファイル CI（ワークフロー `Optional Profiles CI`、`.github/workflows/ci-optional-profiles.yml`）を整備した。`CI`（Ruff・ty・pytest）はコミット `85457924` の push で成功を確認済み（2026-12-04T16:07Z、結果 `success`）。`Optional Profiles CI` は未実施。
+- [x] 最小の既定 CI（ワークフロー `CI`、`.github/workflows/ci.yml`）と任意プロファイル CI（ワークフロー `Optional Profiles CI`、`.github/workflows/ci-optional-profiles.yml`）を整備した。MVP 作業時点は `push` 禁止のためリモート CI 未実施だったが、後に公開済みコミット `8545792` の push で `CI`（Ruff・ty・pytest・オフライン生成確認）の成功を確認した（2026-12-04T16:07Z、結果 `success`）。現在の枝に `push` の許可は無く、`Optional Profiles CI` は未実施のまま。
 - [x] README に Quickstart、実行例、スキーマ、ディレクトリ一覧、拡張ポイント、ADR、ロードマップ、移行計画、チェックポイントを揃えた。
 - [ ] `pending`: `textlint` による日本語校正（ローカル環境に `textlint` 未導入のため `scripts/validate_docs.py --prose-dir` で禁止語ゼロを確認し、`textlint` 不在を明記）。
 - [x] コミット対象はスコープ内のソース・テスト・文書のみとし、`outputs/` / `.venv` / キャッシュを含めない。

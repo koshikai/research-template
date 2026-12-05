@@ -160,7 +160,7 @@ tests/                        # 既存 3 テスト + P0/P1 回帰・並行・参
 
 - 計算バックエンド追加: テンプレート本体は `dependencies = []` を維持し、研究リポジトリ側で任意依存（例: 独自の Rust 拡張パッケージ）を追加します。実行時は `ProvenanceOptions(backend=..., external_dependencies=...)` に `build_info()` と wheel ハッシュを記録します。
 - **新規プロファイル追加**: [profiles.py](src/ai_research_template/profiles.py) の `VALID_PROFILES` とステージング出力関数を追加し、空ディレクトリ禁止・原子的移動・実測 lock 原則に従います。
-- 未検証・`pending` 機能の扱い: 外部関数連携（FFI）は、テンプレート単体の合成データで確認済みです（`docs/releases/v0.1.0.md:27,33`）。既存の研究リポジトリへの適用は未実施で、他のプラットフォームも未検証です。wheel のハッシュはビルドごとに変わり、ビット単位の再現性は主張しません。`lean`/`lake`/`elan` による `lake build` 検証は `pending` のまま残します。本番 MathKB や Research Hub への接続は別段の承認のもとで拡張します。
+- 未検証・`pending` 機能の扱い: 外部関数連携（FFI）は、テンプレート単体の合成した 1〜12 ノードの全 8,190 状態（8,190 / 8,190 状態）で確認済みです（`docs/releases/v0.1.0.md:27,33`）。既存の研究リポジトリへの適用は未実施で、他のプラットフォームも未検証です。wheel のハッシュはビルドごとに変わり、ビット単位の再現性は主張しません。`lean`/`lake`/`elan` による `lake build` 検証は `pending` のまま残します。本番 MathKB や Research Hub への接続は別段の承認のもとで拡張します。
 
 ## 設計文書・計画・チェックポイント
 
@@ -172,6 +172,7 @@ tests/                        # 既存 3 テスト + P0/P1 回帰・並行・参
 - エージェント運用仕様: [docs/specs/agent-operations.md](docs/specs/agent-operations.md)
 - 既存 5 リポジトリ移行計画: [docs/specs/migration-plan.md](docs/specs/migration-plan.md)
 - 共通研究ルール: [docs/common-rules.md](docs/common-rules.md)
+- v0.1.0 仕様・文書の訂正一覧: [docs/releases/v0.1.0-corrections.md](docs/releases/v0.1.0-corrections.md)
 - 作業チェックポイント（ブランチ内マイルストーン）: `1e59eed`（基点） → `a754a86`（M1 設計先行） → `ab1ef6b`（M2 P0 実装） → `d638c7d`（M3 P1 実装＋v2 構造検証） → 本コミット（M4 P2・README・CI 仕上げ）
 
 ## ライセンス

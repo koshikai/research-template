@@ -117,13 +117,13 @@ docs/
   - `allowlist` の各要素は `repo`, `commit_sha`（40 桁小文字 16 進必須）, `path`, `approved`（`true` 必須）, `record_category`（既定 `"research"`、`"research"` のみ許可。`"operations"` / `"template"` は `export_operations_catalog` へ分離）を指定する。必要に応じて `run_mode`、`expected_blob_sha256`（または `blob_sha256`）、厳格チャネル用の `verification_receipt` を指定する。
   - 禁止パス・パターン（`docs/templates/`, `docs/examples/`, `outputs/`, `raw/`, `logs/`, `sandbox/`, `.venv/`, `dist/`, `build/`, `.env`, 秘密パターン, 生成 HTML）と `commit_sha` / `blob_sha256` 不一致を拒否する。
 - 読み取り専用モック MCP:
-  - `OfflineMockMcp`: `search_documents(query, *, kind=None)`, `get_document(doc_key)`, `list_proof_statements(doc_key)`, `get_proof_dependencies(statement_id)`
+  - `OfflineMockMcp`: `search_documents(query, *, kind=None)`, `get_document(doc_key)`, `list_proof_statements(doc_key)`, `get_proof_dependencies(doc_key, local_id)`（`src/ai_research_template/integrations.py:727-729`）
   - `validate_proof_review(body, review)` で外部の知識ベースの証明グラフ仕様（1 始まり・両端を含む行範囲、`bodyHash = sha256(utf8(body))`）に従い、`re.split(r"\r?\n", body)` に対する `quote in "\n".join(lines[start - 1 : end])` を検証する。また重複する局所識別子（local ID）の禁止、`proves` 参照の実在、`use.evidence` が所属 `proof.evidence` 行範囲内であることを検証する。具体的な対応関係は非公開側に置く。
-- **Research Hub マニフェスト**:
-  - `build_hub_manifest(...)` / `validate_hub_manifest(manifest)`
+- Research Hub マニフェスト:
+  - `validate_hub_manifest(manifest, *, mode="research")`（実装済み、`src/ai_research_template/integrations.py:934-936`）。なお `build_hub_manifest` は未実装（仕様のみ）であり、`src/`・`scripts/`・`tests/` には存在しない。
   - 正本（`md`, `csv`, `json`, `tex`, `lean`）と派生（`html`）を明示分離し、選定済み集計のみを受理する。
 
 ## 6. P1: エージェント運用契約（`agent_ops.py`）
 
-- `validate_task_contract(contract)`：必須項目（`question`, `scope`, `base_sha`, `owner`, `budget_minutes`, `stop_conditions`, `acceptance_criteria`, `scientific_decision_owner`）の検証。
+- `validate_task_contract(contract)`: 必須項目（`question`, `scope`, `base_sha`, `owner`, `worktree`, `budget_minutes`, `stop_conditions`, `acceptance_criteria`, `scientific_decision_owner`）および `max_writers_per_worktree == 1` の検証（`src/ai_research_template/agent_ops.py:109-112,137-138`）。
 - `verify_owner_lock(owner_path, *, expected_owner, expected_branch, now_utc=None)`：`active=true`・owner 完全一致・branch 一致・`expires_utc` 未期限切れを検証し、失効・取消時は書き込み・自動再開を停止させる。
