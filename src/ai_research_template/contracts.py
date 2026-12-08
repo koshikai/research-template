@@ -8,6 +8,11 @@ Orthogonal axes are kept strictly separate:
 - ``EvidenceClass``: fine-grained epistemic class of a claim
 - ``ResearchLayer``: ``exploration`` vs ``confirmation`` (research iteration layer)
 - ``RecordCategory``: corpus admission category (``research``, ``template``, ...)
+- ``LineState``: research line lifecycle (``active`` / ``closed``), on the line card
+
+Decision records and line cards also carry a small YAML front matter block that
+knowledge-base exporters (MathKB) can read without parsing prose. See
+``validate_record_front_matter``.
 
 Linting and validation never promote a claim to a stronger evidence class.
 """
@@ -84,6 +89,13 @@ class LegacyEvidence(StrEnum):
 class ResearchLayer(StrEnum):
     EXPLORATION = "exploration"
     CONFIRMATION = "confirmation"
+
+
+class LineState(StrEnum):
+    """Research line lifecycle. A closed line is reopened in a new repository."""
+
+    ACTIVE = "active"
+    CLOSED = "closed"
 
 
 class RecordCategory(StrEnum):
@@ -387,6 +399,123 @@ def validate_document_contract(
         errors.extend(md_res.errors)
         warnings.extend(md_res.warnings)
 
+    return ValidationResult(ok=not errors, errors=errors, warnings=warnings)
+
+
+FRONT_MATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n", re.DOTALL)
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_FM_KEY_RE = re.compile(r"^([a-z_][a-z0-9_]*):(?:[ \t]+(.*?))?[ \t]*$")
+
+# Keys each record type declares in its front matter. Values are flat scalars,
+# or YAML flow lists of strings for ``supersedes``.
+RECORD_FRONT_MATTER: dict[str, dict[str, Any]] = {
+    "decision": {
+        "required": {"decision_state": DecisionState, "date": "date", "line": "text"},
+        "optional": {"supersedes": "list", "superseded_by": "text"},
+    },
+    "line": {
+        "required": {"line_state": LineState, "updated": "date"},
+        "optional": {"closed_by": "text"},
+    },
+}
+
+
+def _parse_scalar(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def _parse_flow_list(raw: str) -> list[str] | None:
+    value = raw.strip()
+    if not (value.startswith("[") and value.endswith("]")):
+        return None
+    inner = value[1:-1].strip()
+    if not inner:
+        return []
+    items: list[str] = []
+    for match in re.finditer(r"""\s*("([^"]*)"|'([^']*)'|[^,]+?)\s*(?:,|$)""", inner):
+        token = match.group(2) if match.group(2) is not None else match.group(3)
+        items.append(token if token is not None else match.group(1).strip())
+    return [item for item in items if item]
+
+
+def parse_front_matter(body: str) -> tuple[dict[str, Any] | None, list[str]]:
+    """Parse the leading ``---`` block as flat ``key: value`` lines.
+
+    Returns ``(None, [])`` when there is no front matter. Only the subset the
+    record templates use is accepted (no nesting), so no YAML library is needed.
+    """
+    match = FRONT_MATTER_RE.match(body)
+    if not match:
+        return None, []
+    meta: dict[str, Any] = {}
+    errors: list[str] = []
+    for lineno, line in enumerate(match.group(1).splitlines(), start=2):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key_match = _FM_KEY_RE.match(line)
+        if not key_match:
+            errors.append(f"front matter line {lineno}: expected 'key: value'")
+            continue
+        key, raw = key_match.group(1), key_match.group(2) or ""
+        if key in meta:
+            errors.append(f"front matter line {lineno}: duplicate key {key!r}")
+            continue
+        listed = _parse_flow_list(raw)
+        meta[key] = listed if listed is not None else _parse_scalar(raw)
+    return meta, errors
+
+
+def validate_record_front_matter(body: str, record_type: str) -> ValidationResult:
+    """Validate the front matter of a decision record or a line card.
+
+    ``decision_state: superseded`` requires ``superseded_by``; ``supersedes`` names
+    the replaced records as ``<path>`` or ``<path>#<section>`` (a partial replacement),
+    with a ``<repo>/`` prefix for another repository.
+    """
+    if record_type not in RECORD_FRONT_MATTER:
+        raise ValueError(f"unknown record type {record_type!r}")
+    spec = RECORD_FRONT_MATTER[record_type]
+    meta, errors = parse_front_matter(body)
+    warnings: list[str] = []
+    if meta is None:
+        return ValidationResult(ok=False, errors=["missing front matter block (---)"])
+    allowed = {**spec["required"], **spec["optional"]}
+    for key in meta:
+        if key not in allowed:
+            warnings.append(f"unknown front matter key {key!r}")
+    for key, kind in allowed.items():
+        value = meta.get(key)
+        if value in (None, "", []):
+            if key in spec["required"]:
+                errors.append(f"front matter {key!r} is required")
+            continue
+        if isinstance(kind, type) and issubclass(kind, StrEnum):
+            _check_enum(value, kind, key, errors)
+        elif kind == "date":
+            if not isinstance(value, str) or not DATE_RE.match(value):
+                errors.append(f"front matter {key!r} must be YYYY-MM-DD")
+        elif kind == "list":
+            if not isinstance(value, list):
+                errors.append(f'front matter {key!r} must be a list like ["path"]')
+        elif not isinstance(value, str):
+            errors.append(f"front matter {key!r} must be a string")
+    if (
+        record_type == "decision"
+        and meta.get("decision_state") == DecisionState.SUPERSEDED
+        and not meta.get("superseded_by")
+    ):
+        errors.append("decision_state 'superseded' requires superseded_by")
+    if (
+        record_type == "line"
+        and meta.get("line_state") == LineState.CLOSED
+        and not meta.get("closed_by")
+    ):
+        warnings.append(
+            "line_state 'closed' should name the closing record in closed_by"
+        )
     return ValidationResult(ok=not errors, errors=errors, warnings=warnings)
 
 
