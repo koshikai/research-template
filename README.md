@@ -106,6 +106,25 @@ uv run --locked python scripts/promote_run.py \
 | 方針と判断理由 | [ひな形](docs/templates/decision.md)を `docs/decisions/` にコピー |
 | 実験設定と実装 | 設定は `configs/`、実装は [src/](src/)、実行 CLI は [scripts/](scripts/) に追加 |
 
+### 状態と置き換えの書き方
+
+判断の記録とラインカードは、先頭の `---` の間に状態を書きます。MathKB などの検索基盤は、本文ではなくこの欄を読みます。
+
+| 記録 | 欄 |
+| --- | --- |
+| 判断（`docs/decisions/`） | `decision_state`（`proposed` / `accepted` / `rejected` / `superseded`）、`date`、`line`、`supersedes`（置き換える判断。一部の節だけなら `<path>#<見出し>`）、`superseded_by` |
+| ラインカード（`docs/lines/`） | `line_state`（`active` / `closed`）、`updated`、`closed_by`。終了したラインは再開せず、新しいリポジトリで新しいラインとして始める |
+
+判断を置き換えるときは、新しい判断の `supersedes` と、古い判断の `decision_state: superseded`・`superseded_by` を同じコミットで書きます。確かめるには次を実行します（参照先の記録が無ければ失敗します）。
+
+```bash
+uv run --locked python scripts/validate_docs.py --records .
+```
+
+### 新しい研究リポジトリを作るとき
+
+GitHub の Use this template で作ると、このテンプレート自身の設計文書（`docs/decisions/0001-vnext-architecture.md`、`docs/specs/`、`docs/releases/`、`docs/roadmap.md`、`docs/acceptance-checklist.md`、`docs/examples/`）も複製されます。研究の記録と混ざって検索基盤に取り込まれるので、最初のコミットで消します。`docs/templates/` と `docs/common-rules.md` は残します。
+
 ### 実験
 
 1. 実行前に、問い、比較対象、指標、単位・分母、判定条件を研究計画に書きます。
