@@ -98,24 +98,33 @@ uv run --locked python scripts/promote_run.py \
 
 ## 研究ラインと実験
 
-[ラインカード](docs/templates/research-line.md)を `docs/lines/<line-id>.md` にコピーして運用します。
+[ラインカード](docs/templates/research-line.md)を `docs/lines/<line-id>.md` にコピーして運用します。複数のリポジトリにまたがるラインでは、カードの正本を一つに決め、各 README からリンクします。
 
-| 記録 | 置き場 |
-| --- | --- |
-| 研究計画と結果 | [ひな形](docs/templates/study.md)を `docs/studies/` にコピー |
-| 方針と判断理由 | [ひな形](docs/templates/decision.md)を `docs/decisions/` にコピー |
-| 実験設定と実装 | 設定は `configs/`、実装は [src/](src/)、実行 CLI は [scripts/](scripts/) に追加 |
+置き場所によって、MathKB で検索するときの文書種別（`kind`）が決まります。
+
+| 記録 | 置き場 | MathKB の種別 |
+| --- | --- | --- |
+| ラインカード | `docs/lines/` | `doc` |
+| 研究計画と結果 | [ひな形](docs/templates/study.md)を `docs/studies/` にコピー | `study` |
+| 計画・実験報告を分ける場合 | 計画は `docs/plans/`、実験報告は `docs/experiments/` | `plan` / `experiment` |
+| 方針と判断理由 | [ひな形](docs/templates/decision.md)を `docs/decisions/` にコピー | `adr` |
+
+実験設定は `configs/`、実装は [src/](src/)、実行 CLI は [scripts/](scripts/) に置きます。
 
 ### 状態と置き換えの書き方
 
-判断の記録とラインカードは、先頭の `---` の間に状態を書きます。MathKB などの検索基盤は、本文ではなくこの欄を読みます。
+判断の記録とラインカードは、先頭の `---` の間に状態を書きます。テンプレートの文書検証ではこの欄を読みます。
 
 | 記録 | 欄 |
 | --- | --- |
 | 判断（`docs/decisions/`） | `decision_state`（`proposed` / `accepted` / `rejected` / `superseded`）、`date`、`line`、`supersedes`（置き換える判断。一部の節だけなら `<path>#<見出し>`）、`superseded_by` |
 | ラインカード（`docs/lines/`） | `line_state`（`active` / `closed`）、`updated`、`closed_by`。終了したラインは再開せず、新しいリポジトリで新しいラインとして始める |
 
-判断を置き換えるときは、新しい判断の `supersedes` と、古い判断の `decision_state: superseded`・`superseded_by` を同じコミットで書きます。確かめるには次を実行します（参照先の記録が無ければ失敗します）。
+判断を置き換えるときは、新しい判断の `supersedes` に旧文書のパス（例 `["docs/decisions/0001-example.md"]`）、旧文書の `superseded_by` に新文書のパスを書き、同じコミットに入れます。旧文書全体が置き換わったときは、旧文書の `decision_state` を `superseded` にします。一部の節を置き換えるときは、両方のパスの末尾に `#旧文書の対象節名` を添え、変更の範囲を本文に書きます。
+
+MathKB の自動抽出には、同じリポジトリ内にあり、どちらも索引に収録される文書のパスを使います。別リポジトリの判断を置き換える場合は、本文にコミットを固定したリンクを置き、検索結果への反映は同期の担当者に伝えます。
+
+新しい研究リポジトリで、下記のテンプレート由来の設計文書を取り除いたら、冒頭の項目と同じリポジトリ内の参照先を次のコマンドで確認できます。
 
 ```bash
 uv run --locked python scripts/validate_docs.py --records .
@@ -132,6 +141,18 @@ GitHub の Use this template で作ると、このテンプレート自身の設
 3. 完了済み run への後続書き込み（保持済み logger handler からの `emit()` を含む）は同一 run ロック下で拒否されます。再試行は別 run ID または `resume_or_branch_run` で派生させます。
 4. `outputs/` は Git 追跡対象外です。`latest` は明示作成された `output_root` の内側にある完了済み run のみを指します。
 5. 本体の不変性は API 経由の改変防止と事後 SHA-256 検証（`api_enforced_not_os_root`）を保証するものであり、OS/root によるディスク上の直接改変まで防ぐものではありません。
+
+## MathKB で検索する
+
+新しいリポジトリを索引に載せるときは、同期の担当者に対象ブランチと収録する文書のパスを伝えます。同期側でリポジトリとパスを登録してから、対象ブランチに入ったコミットの文書が夜間同期で反映されます。現行の書き出しは、前後の空白を除いて 200 文字未満の Markdown を除外します。登録時に `docs/templates/` は収録範囲から外します。
+
+検索結果に表示するライン状態（`active` / `closed`）は、同期側でリポジトリごとに設定します。ラインカードを更新するときに検索結果の表示も変える場合は、同期の担当者に伝えます。
+
+実験報告には run ID、実行コードのコミット、指標の単位と分母、成果物の保存先を記します。MathKB で run を検索するには、同期側で run を収穫対象に加え、overview の `kb/runs.jsonl` に反映する必要があります。
+
+同期後は `research_search` に `repo` と `kind` を指定して検索し、`research_get` に `docKey`（`<repo>:<path>`）と `commitSha` を渡して、登録した版の本文を確認します。run を検索するときは `kind=run` を明示します。本文の引用には `<repo>/<path>@<sha>:L<開始行>-L<終了行>` を使い、`research_verify_citations` で照合できます。
+
+同期の仕様は [overview の書き出しスクリプト](https://github.com/koshikai/edge-removal-transfer-overview/blob/317c2a1157c7597757416aad156222c914aad93c/scripts/export_rag_corpus.py)と [MathKB の MCP 仕様](https://github.com/koshikai/mathkb/blob/14fae84755586d78fa39a39e42394de26aa67ed0/docs/mcp.md)を参照してください。
 
 ## スキーマと契約一覧
 

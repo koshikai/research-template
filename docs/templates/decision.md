@@ -7,11 +7,9 @@ superseded_by:
 ---
 # 判断の題名
 
-先頭の `---` の間は、MathKB などの検索基盤が読む欄です。値は次から選び、本文と食い違わないようにします。
+決めたこと、理由、適用範囲を冒頭の一段落にまとめる。提案中なら、判断を求める点を書く。
 
-- `decision_state`: `proposed`（提案中）/ `accepted`（採用）/ `rejected`（却下）/ `superseded`（置換済み）
-- `supersedes`: この判断が置き換える判断。`["docs/decisions/0003-x.md"]` のように並べる。一部の節だけを置き換えるときは `"docs/decisions/0003-x.md#3. 評価の手順"` のように節の見出しを `#` の後に書く。別のリポジトリの判断は `"<repo>/docs/decisions/0003-x.md"`
-- `superseded_by`: この判断を置き換えた判断。`decision_state` を `superseded` にするときは必ず書く。置き換えた側の `supersedes` にもこの判断を書く
+<!-- 冒頭の項目は README.md の「状態と置き換えの書き方」を参照し、このコメントを削除する。 -->
 
 ## 背景と選択肢
 
