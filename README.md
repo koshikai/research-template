@@ -118,7 +118,7 @@ uv run --locked python scripts/promote_run.py \
 | 記録 | 欄 |
 | --- | --- |
 | 判断（`docs/decisions/`） | `decision_state`（`proposed` / `accepted` / `rejected` / `superseded`）、`date`、`line`、`supersedes`（置き換える判断。一部の節だけなら `<path>#<見出し>`）、`superseded_by` |
-| ラインカード（`docs/lines/`） | `line_state`（`active` / `closed`）、`updated`、`closed_by`。終了したラインは再開せず、新しいリポジトリで新しいラインとして始める |
+| ラインカード（`docs/lines/`） | `line_state`（`active` / `closed`）、`updated`、`closed_by`。終了したラインは再開せず、新しいラインカードを作って元の終了判断を参照する。置き場所は既存分野のリポジトリを原則とし、収まらないときだけ新設する |
 
 判断を置き換えるときは、新しい判断の `supersedes` に旧文書のパス（例 `["docs/decisions/0001-example.md"]`）、旧文書の `superseded_by` に新文書のパスを書き、同じコミットに入れます。旧文書全体が置き換わったときは、旧文書の `decision_state` を `superseded` にします。一部の節を置き換えるときは、両方のパスの末尾に `#旧文書の対象節名` を添え、変更の範囲を本文に書きます。
 
